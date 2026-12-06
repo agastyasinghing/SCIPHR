@@ -4,6 +4,7 @@ Tests for scripts/b2_reconcile.py (FTR-01B2-1, read-only reconciliation).
 All fixtures are synthetic and disposable; no real source file or production
 database is touched.  SQLite is used for the DB path with `PRAGMA query_only`.
 """
+import hashlib
 import os
 import re
 import sys
@@ -22,6 +23,11 @@ from scripts import b2_reconcile as b2  # noqa: E402
 NAN = float("nan")
 
 
+def U(key):
+    """Realistic, synthetic, source-shaped fighter URL (16 lowercase hex id)."""
+    return "http://ufcstats.com/fighter-details/" + hashlib.sha256(key.encode()).hexdigest()[:16]
+
+
 # --------------------------------------------------------------------------- #
 # Synthetic source builder                                                    #
 # --------------------------------------------------------------------------- #
@@ -32,7 +38,7 @@ def bout(d, r, b, *, winner=None, wc="Lightweight", gender="M", result="KO/TKO",
     r_phys, b_phys = r_phys or {}, b_phys or {}
     row = {
         "event_date": d, "f_1_name": r, "f_2_name": b,
-        "f_1_url": r_url or f"http://x/{r}", "f_2_url": b_url or f"http://x/{b}",
+        "f_1_url": r_url or U(r), "f_2_url": b_url or U(b),
         "winner": winner if winner is not None else r, "weight_class": wc,
         "gender": gender, "result": result, "result_details": details,
         "finish_round": fr, "finish_time": ft, "num_rounds": rounds,
@@ -222,12 +228,12 @@ def fighters_of(rows):
 def test_womens_catch_weight_does_not_flip_sex_or_division():
     rows = [
         bout("2022-01-01", "Wendy", "Vera", wc="Women's Flyweight", gender="F",
-             r_url="u/wendy", b_url="u/vera"),
+             r_url=U("wendy"), b_url=U("vera")),
         bout("2022-06-01", "Wendy", "Vera", wc="Catch Weight", gender="M",   # tagged M in source
-             r_url="u/wendy", b_url="u/vera", fight_url="f2"),
+             r_url=U("wendy"), b_url=U("vera"), fight_url="f2"),
     ]
     s, cf, fighters, _ = fighters_of(rows)
-    w = fighters["u/wendy"]
+    w = fighters[U("wendy")]
     assert w["sex"] == "F" and w["sex_basis"] == "F_women_division"
     assert w["primary_division"] == "Women's Flyweight"          # catch bout is later but not standard
     assert w["divisions_fought"] == ["Women's Flyweight"]
@@ -237,22 +243,22 @@ def test_womens_catch_weight_does_not_flip_sex_or_division():
 
 
 def test_weak_sex_evidence_is_labelled():
-    rows = [bout("2000-01-01", "Big", "Bigger", wc="Open Weight", r_url="u/big", b_url="u/bigger")]
+    rows = [bout("2000-01-01", "Big", "Bigger", wc="Open Weight", r_url=U("big"), b_url=U("bigger"))]
     _, _, fighters, _ = fighters_of(rows)
-    assert fighters["u/big"]["sex"] == "M" and fighters["u/big"]["sex_basis"] == "M_nonstandard_only"
-    assert fighters["u/big"]["primary_division"] is None
-    assert fighters["u/big"]["primary_division_basis"] == "no_standard_division_bout"
+    assert fighters[U("big")]["sex"] == "M" and fighters[U("big")]["sex_basis"] == "M_nonstandard_only"
+    assert fighters[U("big")]["primary_division"] is None
+    assert fighters[U("big")]["primary_division_basis"] == "no_standard_division_bout"
 
 
 def test_primary_division_is_most_recent_standard_bout():
     rows = [
-        bout("2019-01-01", "Mover", "X", wc="Welterweight", r_url="u/m", b_url="u/x"),
-        bout("2020-01-01", "Mover", "Y", wc="Middleweight", r_url="u/m", b_url="u/y"),
-        bout("2021-01-01", "Mover", "Z", wc="Catch Weight", r_url="u/m", b_url="u/z"),
+        bout("2019-01-01", "Mover", "X", wc="Welterweight", r_url=U("m"), b_url=U("x")),
+        bout("2020-01-01", "Mover", "Y", wc="Middleweight", r_url=U("m"), b_url=U("y")),
+        bout("2021-01-01", "Mover", "Z", wc="Catch Weight", r_url=U("m"), b_url=U("z")),
     ]
     _, _, fighters, _ = fighters_of(rows)
-    assert fighters["u/m"]["primary_division"] == "Middleweight"
-    assert fighters["u/m"]["divisions_fought"] == ["Welterweight", "Middleweight"]
+    assert fighters[U("m")]["primary_division"] == "Middleweight"
+    assert fighters[U("m")]["divisions_fought"] == ["Welterweight", "Middleweight"]
 
 
 def test_missing_division_bout_has_null_division_and_basis():
@@ -263,31 +269,31 @@ def test_missing_division_bout_has_null_division_and_basis():
 
 
 def test_missing_physicals_stay_null_not_zero():
-    rows = [bout("2020-01-01", "A", "B", r_url="u/a", b_url="u/b",
+    rows = [bout("2020-01-01", "A", "B", r_url=U("a"), b_url=U("b"),
                  r_phys={"h": NAN, "reach": NAN, "age": NAN, "w": NAN, "dob": NAN})]
     _, _, fighters, _ = fighters_of(rows)
-    a = fighters["u/a"]
+    a = fighters[U("a")]
     assert a["height_cm_src"] is None and a["reach_cm_src"] is None
     assert a["age_src"] is None and a["weight_lbs_src"] is None      # never 0 / 185
-    assert fighters["u/b"]["height_cm_src"] == 180.0
+    assert fighters[U("b")]["height_cm_src"] == 180.0
 
 
 def test_placeholder_career_block_is_labelled_not_invented():
     zeros = {c: 0.0 for c in b2.CAREER_COLS}
-    _, _, fighters, _ = fighters_of([bout("2020-01-01", "A", "B", r_url="u/a", b_url="u/b", r_phys=zeros)])
-    assert fighters["u/a"]["career_block_basis"] == "source_placeholder_zero"
-    assert fighters["u/b"]["career_block_basis"] == "source_values"
+    _, _, fighters, _ = fighters_of([bout("2020-01-01", "A", "B", r_url=U("a"), b_url=U("b"), r_phys=zeros)])
+    assert fighters[U("a")]["career_block_basis"] == "source_placeholder_zero"
+    assert fighters[U("b")]["career_block_basis"] == "source_values"
 
 
 def identity_rows():
     return [
         # Bruno Silva: one name, two different source URLs (two people)
-        bout("2020-01-01", "Bruno Silva", "Opp1", r_url="u/bruno-fly", b_url="u/o1", wc="Flyweight"),
-        bout("2021-01-01", "Bruno Silva", "Opp2", r_url="u/bruno-mw", b_url="u/o2", wc="Middleweight"),
+        bout("2020-01-01", "Bruno Silva", "Opp1", r_url=U("bruno-fly"), b_url=U("o1"), wc="Flyweight"),
+        bout("2021-01-01", "Bruno Silva", "Opp2", r_url=U("bruno-mw"), b_url=U("o2"), wc="Middleweight"),
         # Rendon: one URL, two spellings
-        bout("2023-01-01", "Montserrat Rendon", "Opp3", r_url="u/rendon", b_url="u/o3",
+        bout("2023-01-01", "Montserrat Rendon", "Opp3", r_url=U("rendon"), b_url=U("o3"),
              wc="Women's Bantamweight", gender="F"),
-        bout("2025-01-01", "Montse Rendon", "Opp4", r_url="u/rendon", b_url="u/o4",
+        bout("2025-01-01", "Montse Rendon", "Opp4", r_url=U("rendon"), b_url=U("o4"),
              wc="Women's Bantamweight", gender="F"),
     ]
 
@@ -302,19 +308,19 @@ def db_fighter_rows(names):
 def test_bruno_silva_held_and_rendon_flagged():
     s, cf, fighters, ident = fighters_of(identity_rows())
     assert list(ident["names_with_multiple_urls"]) == ["Bruno Silva"]
-    assert list(ident["urls_with_multiple_names"]) == ["u/rendon"]
+    assert list(ident["urls_with_multiple_names"]) == [U("rendon")]
     assert ident["name_url_pairs"] == ident["distinct_urls"] + 1
     names = ["Bruno Silva", "Montserrat Rendon", "Montse Rendon", "Opp1", "Opp2", "Opp3", "Opp4"]
     payload, summ = b2.build_fighter_payload(db_fighter_rows(names), fighters, ident, "p")
     assert summ["held_rows"] == 1 and summ["held"][0]["name"] == "Bruno Silva"
     assert 100 not in payload                                  # held: nothing proposed for the row
     assert summ["shared_url_flagged_rows"] == 2                # both Rendon rows preserved
-    rend = [p for p in payload.values() if p["source_fighter_url"] == "u/rendon"]
+    rend = [p for p in payload.values() if p["source_fighter_url"] == U("rendon")]
     assert len(rend) == 2 and all(p["identity_flag"] == "SOURCE_URL_UNDER_MULTIPLE_NAMES" for p in rend)
     assert all(p["sex"] == "F" for p in rend)
     # both Bruno URLs are preserved on the bouts, never merged
     fp, _ = b2.build_fight_payload(s, {0: 1, 1: 2, 2: 3, 3: 4}, "p")
-    assert {fp[1]["r_source_fighter_url"], fp[2]["r_source_fighter_url"]} == {"u/bruno-fly", "u/bruno-mw"}
+    assert {fp[1]["r_source_fighter_url"], fp[2]["r_source_fighter_url"]} == {U("bruno-fly"), U("bruno-mw")}
 
 
 def test_db_fighter_without_source_is_reported_not_written():
@@ -456,9 +462,9 @@ import json  # noqa: E402
 
 def three_rows():
     return [
-        bout("2020-01-01", "A", "B", r_url="u/a", b_url="u/b"),
-        bout("2020-02-01", "C", "D", r_url="u/c", b_url="u/d", result="Decision", details="Unanimous", ft="5:00", fr=3),
-        bout("2020-03-01", "E", "F", r_url="u/e", b_url="u/f", result="Submission", details="Armbar"),
+        bout("2020-01-01", "A", "B", r_url=U("a"), b_url=U("b")),
+        bout("2020-02-01", "C", "D", r_url=U("c"), b_url=U("d"), result="Decision", details="Unanimous", ft="5:00", fr=3),
+        bout("2020-03-01", "E", "F", r_url=U("e"), b_url=U("f"), result="Submission", details="Armbar"),
     ]
 
 
@@ -599,13 +605,13 @@ def test_compare_converted_never_drops_or_intersects():
     ("f_1_url", "0", "missing_red_urls"),
 ])
 def test_cli_missing_corner_url_fails_even_if_fighter_has_other_valid_bout(tmp_path, col, bad, side):
-    rows = three_rows() + [bout("2021-01-01", "A", "B", r_url="u/a", b_url="u/b", fight_url="x")]
+    rows = three_rows() + [bout("2021-01-01", "A", "B", r_url=U("a"), b_url=U("b"), fight_url="x")]
     rows[0][col] = bad                     # fighter A/B still has a valid URL in bout 4
     code, rep = cli(tmp_path, rows)
     u = rep["corner_url_completeness"]
     assert code == 1 and u[side] == 1 and u["affected_bouts"] == 1
     assert len(u["samples"]) == 1 and rep["payload_hashes"] is None and not rep["migration_ready"]
-    assert "source URLs: bouts with any missing corner URL == 0" in failed(rep)
+    assert "source URLs: bouts with any missing/malformed corner URL == 0" in failed(rep)
 
 
 def test_missing_url_is_never_inferred_in_payload():
@@ -613,7 +619,7 @@ def test_missing_url_is_never_inferred_in_payload():
     rows[0]["f_1_url"] = "  "
     s = src_df(rows)
     payload, _ = b2.build_fight_payload(s, {0: 1, 1: 2, 2: 3}, "p")
-    assert payload[1]["r_source_fighter_url"] is None and payload[1]["b_source_fighter_url"] == "u/b"
+    assert payload[1]["r_source_fighter_url"] is None and payload[1]["b_source_fighter_url"] == U("b")
 
 
 def test_complete_urls_and_identity_fixtures_still_ok():
@@ -654,3 +660,114 @@ def test_long_historical_clock_is_not_an_error(tmp_path):
                    num_rounds=1, fight_duration_minutes=8.0)
     code, rep = cli(tmp_path, rows)
     assert code == 0 and rep["fight_payload_summary"]["finish_time_over_300s"] == 1
+
+
+# =========================================================================== #
+# R2 — strict source fighter URL identity                                     #
+# =========================================================================== #
+GOOD = "http://ufcstats.com/fighter-details/9cdd2da1a9104a0b"
+
+
+def test_source_shaped_url_is_valid_and_unaltered():
+    assert b2.classify_fighter_url(GOOD) == (GOOD, "valid")
+    assert b2.classify_fighter_url("  " + GOOD + " ") == (GOOD, "valid")      # only padding is stripped
+    assert b2.classify_fighter_url(U("anything"))[1] == "valid"
+
+
+@pytest.mark.parametrize("v", [NAN, None, "", "   ", "0", "nan", "NULL", "none", "n/a"])
+def test_missing_urls(v):
+    assert b2.classify_fighter_url(v) == (None, "missing")
+
+
+@pytest.mark.parametrize("v", [
+    "not a URL",
+    "ufcstats.com/fighter-details/9cdd2da1a9104a0b",                       # no scheme
+    "https://ufcstats.com/fighter-details/9cdd2da1a9104a0b",               # scheme not seen in source
+    "ftp://ufcstats.com/fighter-details/9cdd2da1a9104a0b",
+    "http://example.com/fighter-details/9cdd2da1a9104a0b",                 # wrong host
+    "http://www.ufcstats.com/fighter-details/9cdd2da1a9104a0b",
+    "http://ufcstats.com.evil.com/fighter-details/9cdd2da1a9104a0b",       # hostname-prefix spoof
+    "http://notufcstats.com/fighter-details/9cdd2da1a9104a0b",
+    "http://ufcstats.com@evil.com/fighter-details/9cdd2da1a9104a0b",       # userinfo trick
+    "http://evil.com@ufcstats.com/fighter-details/9cdd2da1a9104a0b",
+    "http://ufcstats.com:8080/fighter-details/9cdd2da1a9104a0b",           # port
+    "http://ufcstats.com/fighter-details/",                                # missing identifier
+    "http://ufcstats.com/fighter-details",
+    "http://ufcstats.com/fighter-details/9cdd2da1a9104a0",                 # 15 chars
+    "http://ufcstats.com/fighter-details/9cdd2da1a9104a0bb",               # 17 chars
+    "http://ufcstats.com/fighter-details/9CDD2DA1A9104A0B",                # uppercase
+    "http://ufcstats.com/fighter-details/9cdd2da1a9104a0z",                # non-hex
+    "http://ufcstats.com/fight-details/9cdd2da1a9104a0b",                  # wrong resource path
+    "http://ufcstats.com/fighter-details/9cdd2da1a9104a0b/",               # trailing slash
+    "http://ufcstats.com/fighter-details/9cdd2da1a9104a0b?x=1",            # query
+    "http://ufcstats.com/fighter-details/9cdd2da1a9104a0b#frag",           # fragment
+    "http://ufcstats.com/fighter-details/9cdd2da1a9104a0b?",               # bare '?'
+    "http://ufcstats.com/fighter-details/9cdd2da1a9104a0b extra",
+    "http://ufcstats.com//fighter-details/9cdd2da1a9104a0b",
+])
+def test_malformed_urls_rejected(v):
+    assert b2.classify_fighter_url(v) == (None, "malformed")
+
+
+def test_codex_exact_case_malformed_url_in_both_csvs(tmp_path):
+    """One URL becomes 'not a URL' in BOTH files, fixture hashes updated to match."""
+    def bad_orig(d):
+        d.loc[0, "f_1_url"] = "not a URL"
+    def bad_conv(d):
+        d.loc[0, "r_url"] = "not a URL"
+    code, rep = cli(tmp_path, three_rows(), edit_orig=bad_orig, edit_conv=bad_conv)
+    u = rep["corner_url_completeness"]
+    assert rep["hashes"]["all_match"] is True
+    assert code == 1 and u["malformed_red_urls"] == 1 and u["missing_red_urls"] == 0
+    assert u["affected_bouts"] == 1 and u["samples"][0]["red"] == "malformed"
+    assert rep["migration_ready"] is False and rep["payload_hashes"] is None
+    assert "source URLs: malformed red-corner (f_1_url) == 0" in failed(rep)
+
+
+def test_malformed_blue_url_and_missing_are_counted_separately(tmp_path):
+    def edit(d):
+        d.loc[0, "f_2_url"] = "http://ufcstats.com.evil.com/fighter-details/9cdd2da1a9104a0b"
+        d.loc[1, "f_1_url"] = "   "
+    code, rep = cli(tmp_path, three_rows(), edit_orig=edit)
+    u = rep["corner_url_completeness"]
+    assert code == 1 and u["malformed_blue_urls"] == 1 and u["missing_red_urls"] == 1
+    assert u["malformed_red_urls"] == 0 and u["missing_blue_urls"] == 0 and u["affected_bouts"] == 2
+
+
+def test_same_malformed_text_for_two_fighters_makes_no_alias_group():
+    rows = three_rows()
+    rows[0]["f_1_url"] = "not a URL"
+    rows[1]["f_1_url"] = "not a URL"
+    s = src_df(rows)
+    u = b2.corner_url_completeness(s)
+    assert u["malformed_red_urls"] == 2
+    _, cf, fighters, ident = fighters_of(rows)
+    assert "not a URL" not in fighters and "not a URL" not in ident["names_by_url"]
+    assert ident["urls_with_multiple_names"] == {}                  # A and C are not aliases
+    payload, _ = b2.build_fight_payload(s, {0: 1, 1: 2, 2: 3}, "p")
+    assert payload[1]["r_source_fighter_url"] is None and payload[2]["r_source_fighter_url"] is None
+
+
+def test_malformed_url_is_not_repaired_from_name_or_other_bouts():
+    rows = three_rows() + [bout("2021-01-01", "A", "B")]            # A has a valid URL elsewhere
+    rows[0]["f_1_url"] = "garbage"
+    s = src_df(rows)
+    payload, _ = b2.build_fight_payload(s, {i: i + 1 for i in range(4)}, "p")
+    assert payload[1]["r_source_fighter_url"] is None               # no inference from bout 4 / name
+
+
+def test_realistic_bruno_and_rendon_urls_still_follow_policy():
+    s = src_df(identity_rows())
+    assert b2.corner_url_completeness(s)["affected_bouts"] == 0
+    _, _, fighters, ident = fighters_of(identity_rows())
+    assert set(ident["names_with_multiple_urls"]["Bruno Silva"]) == {U("bruno-fly"), U("bruno-mw")}
+    assert ident["urls_with_multiple_names"][U("rendon")] == ["Montse Rendon", "Montserrat Rendon"]
+    names = ["Bruno Silva", "Montserrat Rendon", "Montse Rendon"]
+    payload, summ = b2.build_fighter_payload(db_fighter_rows(names), fighters, ident, "p")
+    assert summ["held_rows"] == 1 and len(payload) == 2
+    assert {p["source_fighter_url"] for p in payload.values()} == {U("rendon")}
+
+
+def test_cli_realistic_identity_fixture_passes(tmp_path):
+    code, rep = cli(tmp_path, identity_rows())
+    assert code == 0 and rep["corner_url_completeness"]["affected_bouts"] == 0

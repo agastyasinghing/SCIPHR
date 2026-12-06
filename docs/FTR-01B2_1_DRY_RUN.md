@@ -4,7 +4,7 @@
 **Run date:** 2026-12-05  **Mode:** strict read-only. No database write, no schema change, no migration, no input-file change.
 **Labels:** **OBSERVED** (this run) · **PROPOSED** · **DECISION** (needs a human).
 
-Deliverables: `backend/scripts/b2_reconcile.py` (tool) · `backend/tests/test_b2_reconcile.py` (81 tests after R1) · this document.
+Deliverables: `backend/scripts/b2_reconcile.py` (tool) · `backend/tests/test_b2_reconcile.py` (121 tests after R2) · this document.
 
 ---
 
@@ -165,3 +165,39 @@ Codex Cloud confirmed the read-only transaction control, SELECT-only SQL, predic
 | **Fighters payload hash** | `1c9dfb629b6ed3c4ab3b6be85c085cf99506c831f6badd0c73fc97edbfd6061b` — **unchanged** |
 
 The hashes are unchanged because R1 only added validation; payload semantics did not change (clean URLs, clocks and keys were already valid in the real data). **No new data exceptions** were found.
+
+---
+
+## 9. R2 correction (FTR-01B2-1-R2) — source fighter URL identity validation
+
+Codex re-reviewed R1: the original P1 and both P2 findings were resolved; one new P2 remained.
+
+### 9.1 Defect (reproduced by Codex, and by `test_codex_exact_case_malformed_url_in_both_csvs`)
+`_clean_url()` rejected only placeholders (`""`, `0`, `nan`, …) and accepted any other string. One corner URL replaced with `not a URL` in both fixture CSVs (fixture hashes updated) gave exit 0, `migration_ready=true`, published payload hashes. The same text on two fighters also formed a false shared-URL alias group.
+
+### 9.2 Verified source URL format (read-only inspection of both pinned CSVs)
+Original `f_1_url`/`f_2_url` and converted `r_url`/`b_url`: **16,462 values each, 0 nulls.** In both files: scheme `http` only (16,462) · host `ufcstats.com` only · path prefix `/fighter-details` only · identifier length **16** (all) · characters **lowercase hex `[0-9a-f]`** only · no query, fragment, port, userinfo, surrounding whitespace, trailing slash or uppercase.
+**Accepted format (exactly):** `http://ufcstats.com/fighter-details/<16 lowercase hex>`. `https` is deliberately not accepted: it does not occur in the source, and accepting it would let one fighter have two identity strings.
+
+### 9.3 Validation added
+`classify_fighter_url()` (standard library `urllib.parse.urlsplit`, no network) returns `(url|None, valid|missing|malformed)`:
+- **missing:** NaN/None, empty, whitespace-only, placeholder tokens (`0`, `nan`, `none`, `null`, `n/a`, `na`).
+- **malformed (rejected):** arbitrary text (`not a URL`), no scheme, `https`/`ftp`, wrong host, `www.` host, hostname-prefix/suffix spoofs (`ufcstats.com.evil.com`, `notufcstats.com`), userinfo tricks (`ufcstats.com@evil.com`), ports, wrong path (`/fight-details/`), missing identifier, 15/17-character ids, uppercase or non-hex ids, trailing slash, query, fragment, bare `?`, trailing text, doubled slash. The reconstructed string must equal the input, so nothing unexpected can hide in a component.
+- Each corner of each bout is validated independently. A malformed value becomes `null` in the payload, so it can never create or join an alias group; nothing is inferred from names, other bouts, divisions or DOB, and valid strings are never altered.
+- The converted-vs-original comparison now uses the *raw* original URL value, so a malformed string cannot be masked by normalisation (an identical malformed value in both files is still caught by the URL assertions).
+- **Report:** `corner_url_completeness` now has separate `missing_red/blue_urls` and `malformed_red/blue_urls`, `affected_bouts`, ≤5 bout-level samples (with per-corner status) and the accepted format.
+- **Assertions added:** malformed red-corner == 0 · malformed blue-corner == 0 (the "affected bouts" assertion now covers missing **and** malformed). Any failure keeps R1 behaviour: exit 1, `migration_ready=false`, `payload_hashes=null`.
+
+### 9.4 Tests
+121 B2 tests (81 + 40). New: the Codex exact reproduction through the CLI (exit 1); 23 malformed-URL variants; 9 missing variants; valid source-shaped URL unchanged; missing vs malformed counted separately per corner; same malformed text on two fighters creates no alias group; no repair from another bout or the name; realistic source-shaped Bruno Silva (two URLs, held) and Rendon (one shared URL, both rows kept) fixtures; CLI pass for a realistic identity fixture. Existing synthetic fixtures were migrated from `http://x/A` / `u/a` to realistic source-shaped URLs (`http://ufcstats.com/fighter-details/<hash16>`); validation was not weakened. All R1 protections are retained and still tested.
+Full backend suite **844 passed**; prediction isolation **25 passed**.
+
+### 9.5 Real-data rerun (Supabase, `transaction_read_only=on`, two consecutive runs)
+**61 PASS / 0 WARN / 0 FAIL** (59 before; +2 malformed-URL assertions), exit 0, `migration_ready=true`. Both source SHA-256 hashes match; 8,231 / 8,231 bouts reconciled; converted keys all matched once (0 incomplete); missing corner URLs **0**, malformed corner URLs **0**; malformed clocks 0; fights/fighters/`method`/`predictions_log` counts as before (2,615 fighters, 8,231 fights, method non-NULL 0, 9 logged predictions); zero database writes.
+
+| Payload | Before R2 | After R2 |
+|---|---|---|
+| Fights | `26d032a55efe3948a3a233c4f5d5879b10c0473b84f1836784d7ba0c8ab429fe` | **identical** |
+| Fighters | `1c9dfb629b6ed3c4ab3b6be85c085cf99506c831f6badd0c73fc97edbfd6061b` | **identical** |
+
+Unchanged because every real URL already matches the strict format, so no payload value changed. No new data exceptions.

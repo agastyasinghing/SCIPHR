@@ -34,6 +34,7 @@ import re
 import sys
 from collections import Counter, defaultdict
 from datetime import date, datetime
+from urllib.parse import urlsplit
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import pandas as pd
@@ -237,24 +238,60 @@ def _clean_url(v: Any) -> Optional[str]:
     return None if t is None or t.lower() in _INVALID_URL_TOKENS else t
 
 
+# Verified read-only against BOTH pinned CSVs (16,462 corner URLs each, 0 nulls):
+# scheme http only, host ufcstats.com, path /fighter-details/<16 lowercase hex>,
+# no query / fragment / port / userinfo / whitespace / trailing slash / uppercase.
+FIGHTER_URL_SCHEME = "http"
+FIGHTER_URL_HOST = "ufcstats.com"
+_FIGHTER_URL_PATH = re.compile(r"/fighter-details/[0-9a-f]{16}")
+
+
+def classify_fighter_url(v: Any) -> Tuple[Optional[str], str]:
+    """-> (url or None, status) with status in {'valid', 'missing', 'malformed'}.
+
+    Strict and deterministic; nothing is inferred or repaired.  Surrounding
+    whitespace is stripped first (none exists in the source); a value that is
+    empty/whitespace/NaN/a placeholder is *missing*; anything else that is not
+    exactly the source shape is *malformed*.
+    """
+    t = _s(v)
+    if t is None or t.lower() in _INVALID_URL_TOKENS:
+        return None, "missing"
+    try:
+        sp = urlsplit(t)
+        host_ok = sp.netloc == FIGHTER_URL_HOST          # rejects userinfo, port, spoofed/prefixed hosts
+        ok = (sp.scheme == FIGHTER_URL_SCHEME and host_ok and not sp.query and not sp.fragment
+              and _FIGHTER_URL_PATH.fullmatch(sp.path) is not None
+              and t == f"{FIGHTER_URL_SCHEME}://{FIGHTER_URL_HOST}{sp.path}")   # no stray '?', '#', spaces
+    except ValueError:
+        ok = False
+    return (t, "valid") if ok else (None, "malformed")
+
+
 def prepare_source(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     df["date"] = df["event_date"].map(_to_date)
-    for c in ("f_1_url", "f_2_url"):                     # empty/whitespace/placeholder -> None
-        df[c] = df[c].map(_clean_url).astype(object)
+    for c in ("f_1_url", "f_2_url"):
+        df[f"_raw_{c}"] = df[c]                          # untouched value, for converted comparison
+        res = df[c].map(classify_fighter_url)
+        df[f"{c}_status"] = res.map(lambda t: t[1])
+        df[c] = res.map(lambda t: t[0]).astype(object)   # valid URL or None; never a malformed string
     return df
 
 
 def corner_url_completeness(src: pd.DataFrame) -> Dict[str, Any]:
-    """Every bout needs a valid source URL for BOTH corners (no cross-bout credit)."""
-    red = src["f_1_url"].map(lambda v: v is None)
-    blue = src["f_2_url"].map(lambda v: v is None)
-    bad = src[red | blue]
+    """Each bout needs a valid source URL for BOTH corners (no cross-bout credit)."""
+    st = {c: src[f"{c}_status"] for c in ("f_1_url", "f_2_url")}
+    bad = (st["f_1_url"] != "valid") | (st["f_2_url"] != "valid")
     samples = [{"date": str(r["date"]), "r": _s(r["f_1_name"]), "b": _s(r["f_2_name"]),
-                "missing": [c for c, m in (("red", r["f_1_url"] is None), ("blue", r["f_2_url"] is None)) if m]}
-               for _, r in bad.head(5).iterrows()]
-    return {"missing_red_urls": int(red.sum()), "missing_blue_urls": int(blue.sum()),
-            "affected_bouts": int((red | blue).sum()), "samples": samples}
+                "red": r["f_1_url_status"], "blue": r["f_2_url_status"]}
+               for _, r in src[bad].head(5).iterrows()]
+    return {"missing_red_urls": int((st["f_1_url"] == "missing").sum()),
+            "missing_blue_urls": int((st["f_2_url"] == "missing").sum()),
+            "malformed_red_urls": int((st["f_1_url"] == "malformed").sum()),
+            "malformed_blue_urls": int((st["f_2_url"] == "malformed").sum()),
+            "affected_bouts": int(bad.sum()), "samples": samples,
+            "accepted_format": f"{FIGHTER_URL_SCHEME}://{FIGHTER_URL_HOST}/fighter-details/<16 lowercase hex>"}
 
 
 # --------------------------------------------------------------------------- #
@@ -742,7 +779,7 @@ def compare_converted(orig: pd.DataFrame, conv: pd.DataFrame) -> Dict[str, Any]:
     c = conv.assign(_k=c_keys).set_index("_k").reindex(o.index)     # unique keys: safe 1:1 alignment
     mism, samples = {}, []
     for ocol, ccol in pairs:
-        a = o[ocol].map(lambda v: _norm(v, ocol))
+        a = o[f"_raw_{ocol}" if f"_raw_{ocol}" in o.columns else ocol].map(lambda v: _norm(v, ocol))
         b = c[ccol].map(lambda v: _norm(v, ocol))
         diff = a != b
         mism[ocol] = int(diff.sum())
@@ -895,7 +932,9 @@ def reconcile(original: pd.DataFrame, converted: Optional[pd.DataFrame],
     urls = corner_url_completeness(src)
     A.eq("source URLs: missing red-corner (f_1_url) == 0", 0, urls["missing_red_urls"])
     A.eq("source URLs: missing blue-corner (f_2_url) == 0", 0, urls["missing_blue_urls"])
-    A.eq("source URLs: bouts with any missing corner URL == 0", 0, urls["affected_bouts"])
+    A.eq("source URLs: malformed red-corner (f_1_url) == 0", 0, urls["malformed_red_urls"])
+    A.eq("source URLs: malformed blue-corner (f_2_url) == 0", 0, urls["malformed_blue_urls"])
+    A.eq("source URLs: bouts with any missing/malformed corner URL == 0", 0, urls["affected_bouts"])
 
     method_non_null = sum(1 for f in db["fights"] if f.get("method") is not None)
     miss = gsum["physical_unavailable_rows"]
