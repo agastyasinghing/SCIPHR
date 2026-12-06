@@ -1,0 +1,427 @@
+{
+  "migration_id": "001_b2_additive_schema",
+  "version": "b2-additive-1",
+  "ticket": "FTR-01B2-2",
+  "schema": "public",
+  "touched_tables": [
+    "fights",
+    "fighters"
+  ],
+  "files": {
+    "up": {
+      "path": "001_b2_additive_schema.up.sql",
+      "sha256_lf": "a638e481241cf2c72e164795ee51ff388c3828584a8e1df48c62b2c55e46eb16"
+    },
+    "down": {
+      "path": "001_b2_additive_schema.down.sql",
+      "sha256_lf": "bf0db74e2957ac2c725665ca65b76828855afae22f7e5766935c8658f21eef45"
+    }
+  },
+  "new_columns": {
+    "fights": [
+      {
+        "name": "source_fight_url",
+        "pg_type": "TEXT",
+        "data_type": "text",
+        "char_max_length": null
+      },
+      {
+        "name": "r_source_fighter_url",
+        "pg_type": "TEXT",
+        "data_type": "text",
+        "char_max_length": null
+      },
+      {
+        "name": "b_source_fighter_url",
+        "pg_type": "TEXT",
+        "data_type": "text",
+        "char_max_length": null
+      },
+      {
+        "name": "result_category",
+        "pg_type": "TEXT",
+        "data_type": "text",
+        "char_max_length": null
+      },
+      {
+        "name": "decision_type",
+        "pg_type": "TEXT",
+        "data_type": "text",
+        "char_max_length": null
+      },
+      {
+        "name": "finish_round",
+        "pg_type": "SMALLINT",
+        "data_type": "smallint",
+        "char_max_length": null
+      },
+      {
+        "name": "finish_time_seconds",
+        "pg_type": "INTEGER",
+        "data_type": "integer",
+        "char_max_length": null
+      },
+      {
+        "name": "duration_seconds",
+        "pg_type": "INTEGER",
+        "data_type": "integer",
+        "char_max_length": null
+      },
+      {
+        "name": "scheduled_rounds",
+        "pg_type": "SMALLINT",
+        "data_type": "smallint",
+        "char_max_length": null
+      },
+      {
+        "name": "scheduled_rounds_flag",
+        "pg_type": "TEXT",
+        "data_type": "text",
+        "char_max_length": null
+      },
+      {
+        "name": "division_std",
+        "pg_type": "TEXT",
+        "data_type": "text",
+        "char_max_length": null
+      },
+      {
+        "name": "division_basis",
+        "pg_type": "TEXT",
+        "data_type": "text",
+        "char_max_length": null
+      },
+      {
+        "name": "bout_sex_tag",
+        "pg_type": "CHAR(1)",
+        "data_type": "character",
+        "char_max_length": 1
+      },
+      {
+        "name": "is_title_bout",
+        "pg_type": "BOOLEAN",
+        "data_type": "boolean",
+        "char_max_length": null
+      },
+      {
+        "name": "source_provenance",
+        "pg_type": "TEXT",
+        "data_type": "text",
+        "char_max_length": null
+      }
+    ],
+    "fighters": [
+      {
+        "name": "source_fighter_url",
+        "pg_type": "TEXT",
+        "data_type": "text",
+        "char_max_length": null
+      },
+      {
+        "name": "sex",
+        "pg_type": "CHAR(1)",
+        "data_type": "character",
+        "char_max_length": 1
+      },
+      {
+        "name": "sex_basis",
+        "pg_type": "TEXT",
+        "data_type": "text",
+        "char_max_length": null
+      },
+      {
+        "name": "primary_division",
+        "pg_type": "TEXT",
+        "data_type": "text",
+        "char_max_length": null
+      },
+      {
+        "name": "primary_division_basis",
+        "pg_type": "TEXT",
+        "data_type": "text",
+        "char_max_length": null
+      },
+      {
+        "name": "divisions_fought",
+        "pg_type": "JSONB",
+        "data_type": "jsonb",
+        "char_max_length": null
+      },
+      {
+        "name": "height_cm_src",
+        "pg_type": "DOUBLE PRECISION",
+        "data_type": "double precision",
+        "char_max_length": null
+      },
+      {
+        "name": "reach_cm_src",
+        "pg_type": "DOUBLE PRECISION",
+        "data_type": "double precision",
+        "char_max_length": null
+      },
+      {
+        "name": "age_src",
+        "pg_type": "DOUBLE PRECISION",
+        "data_type": "double precision",
+        "char_max_length": null
+      },
+      {
+        "name": "weight_lbs_src",
+        "pg_type": "DOUBLE PRECISION",
+        "data_type": "double precision",
+        "char_max_length": null
+      },
+      {
+        "name": "career_block_basis",
+        "pg_type": "TEXT",
+        "data_type": "text",
+        "char_max_length": null
+      },
+      {
+        "name": "identity_flag",
+        "pg_type": "TEXT",
+        "data_type": "text",
+        "char_max_length": null
+      },
+      {
+        "name": "source_provenance",
+        "pg_type": "TEXT",
+        "data_type": "text",
+        "char_max_length": null
+      }
+    ]
+  },
+  "new_indexes": [
+    {
+      "name": "uq_fights_source_fight_url",
+      "table": "fights",
+      "unique": true,
+      "columns": [
+        "source_fight_url"
+      ],
+      "indexdef": "CREATE UNIQUE INDEX uq_fights_source_fight_url ON public.fights USING btree (source_fight_url)"
+    },
+    {
+      "name": "ix_fighters_source_fighter_url",
+      "table": "fighters",
+      "unique": false,
+      "columns": [
+        "source_fighter_url"
+      ],
+      "indexdef": "CREATE INDEX ix_fighters_source_fighter_url ON public.fighters USING btree (source_fighter_url)"
+    }
+  ],
+  "legacy_expected": {
+    "fights": [
+      {
+        "name": "id",
+        "data_type": "bigint",
+        "nullable": "NO"
+      },
+      {
+        "name": "r_name",
+        "data_type": "text",
+        "nullable": "NO"
+      },
+      {
+        "name": "b_name",
+        "data_type": "text",
+        "nullable": "NO"
+      },
+      {
+        "name": "date",
+        "data_type": "date",
+        "nullable": "NO"
+      },
+      {
+        "name": "winner",
+        "data_type": "text",
+        "nullable": "YES"
+      },
+      {
+        "name": "method",
+        "data_type": "text",
+        "nullable": "YES"
+      },
+      {
+        "name": "weight_class",
+        "data_type": "text",
+        "nullable": "YES"
+      }
+    ],
+    "fighters": [
+      {
+        "name": "id",
+        "data_type": "bigint",
+        "nullable": "NO"
+      },
+      {
+        "name": "name",
+        "data_type": "text",
+        "nullable": "NO"
+      },
+      {
+        "name": "nickname",
+        "data_type": "text",
+        "nullable": "YES"
+      },
+      {
+        "name": "weight_class",
+        "data_type": "text",
+        "nullable": "YES"
+      },
+      {
+        "name": "style",
+        "data_type": "text",
+        "nullable": "YES"
+      },
+      {
+        "name": "is_active",
+        "data_type": "boolean",
+        "nullable": "YES"
+      },
+      {
+        "name": "photo_path",
+        "data_type": "text",
+        "nullable": "YES"
+      },
+      {
+        "name": "weight_lbs",
+        "data_type": "double precision",
+        "nullable": "YES"
+      },
+      {
+        "name": "height_cm",
+        "data_type": "double precision",
+        "nullable": "YES"
+      },
+      {
+        "name": "reach_cm",
+        "data_type": "double precision",
+        "nullable": "YES"
+      },
+      {
+        "name": "wins",
+        "data_type": "integer",
+        "nullable": "YES"
+      },
+      {
+        "name": "losses",
+        "data_type": "integer",
+        "nullable": "YES"
+      },
+      {
+        "name": "draws",
+        "data_type": "integer",
+        "nullable": "YES"
+      },
+      {
+        "name": "age",
+        "data_type": "double precision",
+        "nullable": "YES"
+      },
+      {
+        "name": "slpm",
+        "data_type": "double precision",
+        "nullable": "YES"
+      },
+      {
+        "name": "str_acc",
+        "data_type": "double precision",
+        "nullable": "YES"
+      },
+      {
+        "name": "str_def",
+        "data_type": "double precision",
+        "nullable": "YES"
+      },
+      {
+        "name": "td_avg",
+        "data_type": "double precision",
+        "nullable": "YES"
+      },
+      {
+        "name": "td_acc",
+        "data_type": "double precision",
+        "nullable": "YES"
+      },
+      {
+        "name": "td_def",
+        "data_type": "double precision",
+        "nullable": "YES"
+      },
+      {
+        "name": "sub_avg",
+        "data_type": "double precision",
+        "nullable": "YES"
+      },
+      {
+        "name": "aura_score",
+        "data_type": "numeric",
+        "nullable": "YES"
+      },
+      {
+        "name": "chaos_contribution",
+        "data_type": "numeric",
+        "nullable": "YES"
+      },
+      {
+        "name": "mirage_meter",
+        "data_type": "numeric",
+        "nullable": "YES"
+      },
+      {
+        "name": "composite_score",
+        "data_type": "numeric",
+        "nullable": "YES"
+      },
+      {
+        "name": "last_computed_at",
+        "data_type": "timestamp with time zone",
+        "nullable": "YES"
+      },
+      {
+        "name": "latest_features",
+        "data_type": "json",
+        "nullable": "YES",
+        "data_type_any": [
+          "json",
+          "jsonb"
+        ]
+      },
+      {
+        "name": "was_red",
+        "data_type": "boolean",
+        "nullable": "YES"
+      },
+      {
+        "name": "last_fight_date",
+        "data_type": "date",
+        "nullable": "YES"
+      },
+      {
+        "name": "last_fight_opp",
+        "data_type": "text",
+        "nullable": "YES"
+      },
+      {
+        "name": "created_at",
+        "data_type": "timestamp with time zone",
+        "nullable": "YES"
+      },
+      {
+        "name": "updated_at",
+        "data_type": "timestamp with time zone",
+        "nullable": "YES"
+      }
+    ]
+  },
+  "protected_untouched_tables": [
+    "events",
+    "event_fights",
+    "predictions_log",
+    "odds_history",
+    "narrative_outcomes"
+  ],
+  "all_new_columns_nullable": true
+}
