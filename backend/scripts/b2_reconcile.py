@@ -228,10 +228,33 @@ def load_source(path: str, usecols: List[str]) -> pd.DataFrame:
     return df
 
 
+_INVALID_URL_TOKENS = {"", "0", "nan", "none", "null", "n/a", "na"}
+
+
+def _clean_url(v: Any) -> Optional[str]:
+    """Return a stripped non-empty source URL, else None.  Nothing is inferred."""
+    t = _s(v)
+    return None if t is None or t.lower() in _INVALID_URL_TOKENS else t
+
+
 def prepare_source(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     df["date"] = df["event_date"].map(_to_date)
+    for c in ("f_1_url", "f_2_url"):                     # empty/whitespace/placeholder -> None
+        df[c] = df[c].map(_clean_url).astype(object)
     return df
+
+
+def corner_url_completeness(src: pd.DataFrame) -> Dict[str, Any]:
+    """Every bout needs a valid source URL for BOTH corners (no cross-bout credit)."""
+    red = src["f_1_url"].map(lambda v: v is None)
+    blue = src["f_2_url"].map(lambda v: v is None)
+    bad = src[red | blue]
+    samples = [{"date": str(r["date"]), "r": _s(r["f_1_name"]), "b": _s(r["f_2_name"]),
+                "missing": [c for c, m in (("red", r["f_1_url"] is None), ("blue", r["f_2_url"] is None)) if m]}
+               for _, r in bad.head(5).iterrows()]
+    return {"missing_red_urls": int(red.sum()), "missing_blue_urls": int(blue.sum()),
+            "affected_bouts": int((red | blue).sum()), "samples": samples}
 
 
 # --------------------------------------------------------------------------- #
@@ -285,11 +308,20 @@ def classify_division(label: Any) -> Tuple[Optional[str], str]:
     return None, "unrecognised_label"
 
 
+_CLOCK = re.compile(r"(\d{1,3}):([0-5]\d)")
+
+
 def parse_clock(v: Any) -> Optional[int]:
+    """Strict ``m:ss``: seconds are exactly two digits in [00, 59].
+
+    No five-minute cap is imposed (early no-round-limit bouts run longer).
+    Malformed text (``1:60``, ``1:99``, ``0:999``, ``abc``) returns None so the
+    caller can report it; it is never silently converted.
+    """
     s = _s(v)
     if s is None:
         return None
-    m = re.fullmatch(r"(\d+):(\d{1,2})", s)
+    m = _CLOCK.fullmatch(s)
     return int(m.group(1)) * 60 + int(m.group(2)) if m else None
 
 
@@ -402,9 +434,9 @@ def build_fight_payload(src: pd.DataFrame, matched: Dict[int, int],
         unreliable += flag == "unreliable"
         title_conflict += bool(_TITLE_LABEL.match(_s(r["weight_class"]) or "") and title is False)
         payload[db_id] = {
-            "source_fight_url": _s(r["fight_url"]),
-            "r_source_fighter_url": _s(r["f_1_url"]),
-            "b_source_fighter_url": _s(r["f_2_url"]),
+            "source_fight_url": _clean_url(r["fight_url"]),
+            "r_source_fighter_url": r["f_1_url"],
+            "b_source_fighter_url": r["f_2_url"],
             "result_category": cat,
             "decision_type": dtype,
             "finish_round": None if fr is None else int(fr),
@@ -668,29 +700,56 @@ def _norm(v: Any, col: str) -> str:
 
 
 def compare_converted(orig: pd.DataFrame, conv: pd.DataFrame) -> Dict[str, Any]:
+    """Complete key reconciliation first; values are compared only afterwards.
+
+    Natural key = (date, red name, blue name).  Nothing is hidden: no
+    drop_duplicates, no inner join, no intersection-only comparison.
+    """
     pairs = [("f_1_name", "r_name"), ("f_2_name", "b_name"), ("f_1_url", "r_url"),
              ("f_2_url", "b_url"), ("winner", "winner"), ("weight_class", "weight_class"),
              ("gender", "gender"), ("result", "result"), ("result_details", "result_details"),
              ("finish_round", "finish_round"), ("finish_time", "finish_time"),
              ("num_rounds", "num_rounds"), ("title_fight", "title_fight")]
-    if len(orig) != len(conv):
-        return {"rows_original": len(orig), "rows_converted": len(conv),
-                "row_counts_equal": False, "mismatches": {"_row_count": abs(len(orig) - len(conv))}}
-    # The converter sorts by date; align on (date, r_name, b_name).
-    o = orig.assign(_k=list(zip(orig["date"], orig["f_1_name"], orig["f_2_name"])))
-    c = conv.assign(_d=conv["date"].map(_to_date))
-    c = c.assign(_k=list(zip(c["_d"], c["r_name"], c["b_name"])))
-    o = o.drop_duplicates("_k").set_index("_k")
-    c = c.drop_duplicates("_k").set_index("_k")
-    common = o.index.intersection(c.index)
-    mism = {}
-    for oc, cc in pairs:
-        a = o.loc[common, oc].map(lambda v: _norm(v, oc))
-        b = c.loc[common, cc].map(lambda v: _norm(v, oc))
-        mism[oc] = int((a != b).sum())
-    return {"rows_original": len(orig), "rows_converted": len(conv),
-            "row_counts_equal": True, "keys_aligned": len(common),
-            "mismatches": mism, "total_mismatches": sum(mism.values())}
+    o_keys = [(r["date"], _s(r["f_1_name"]), _s(r["f_2_name"])) for _, r in orig.iterrows()]
+    c_keys = [(_to_date(r["date"]), _s(r["r_name"]), _s(r["b_name"])) for _, r in conv.iterrows()]
+    oc, cc = Counter(o_keys), Counter(c_keys)
+    o_dups = sorted((k for k, n in oc.items() if n > 1), key=str)
+    c_dups = sorted((k for k, n in cc.items() if n > 1), key=str)
+    o_only = sorted((k for k in oc if k not in cc), key=str)
+    c_only = sorted((k for k in cc if k not in oc), key=str)
+    rev = [k for k in o_only if (k[0], k[2], k[1]) in cc]          # informational
+    exact = sum(1 for k, n in oc.items() if n == 1 and cc.get(k) == 1)
+    complete = (len(orig) == len(conv) and not o_dups and not c_dups
+                and not o_only and not c_only and exact == len(orig))
+    fmt = lambda k: {"date": str(k[0]), "r": k[1], "b": k[2]}  # noqa: E731
+    rep: Dict[str, Any] = {
+        "rows_original": len(orig), "rows_converted": len(conv),
+        "row_counts_equal": len(orig) == len(conv),
+        "original_duplicate_keys": len(o_dups), "converted_duplicate_keys": len(c_dups),
+        "original_only_keys": len(o_only), "converted_only_keys": len(c_only),
+        "reversed_corner_keys": len(rev),
+        "exact_matched_keys": exact, "complete_key_coverage": complete,
+        "samples": {"original_duplicate_keys": [fmt(k) for k in o_dups[:5]],
+                    "converted_duplicate_keys": [fmt(k) for k in c_dups[:5]],
+                    "original_only_keys": [fmt(k) for k in o_only[:5]],
+                    "converted_only_keys": [fmt(k) for k in c_only[:5]]},
+    }
+    if not complete:                       # values are meaningless without a bijection
+        rep.update(value_comparison="SKIPPED_INCOMPLETE_KEY_COVERAGE",
+                   mismatches=None, total_mismatches=None)
+        return rep
+    o = orig.assign(_k=o_keys).set_index("_k")
+    c = conv.assign(_k=c_keys).set_index("_k").reindex(o.index)     # unique keys: safe 1:1 alignment
+    mism, samples = {}, []
+    for ocol, ccol in pairs:
+        a = o[ocol].map(lambda v: _norm(v, ocol))
+        b = c[ccol].map(lambda v: _norm(v, ocol))
+        diff = a != b
+        mism[ocol] = int(diff.sum())
+        samples += [{"column": ocol, "date": str(k[0]), "r": k[1], "b": k[2]} for k in a[diff].index[:2]]
+    rep.update(value_comparison="COMPLETE", mismatches=mism,
+               total_mismatches=sum(mism.values()), samples_value_mismatch=samples[:5])
+    return rep
 
 
 # --------------------------------------------------------------------------- #
@@ -817,10 +876,26 @@ def reconcile(original: pd.DataFrame, converted: Optional[pd.DataFrame],
     A.eq("DB legacy physicals == source (NaN->0/185): mismatches", {}, phys_cmp["mismatches"])
     A.true("DB all-zero career set == source placeholder set", phys_cmp["zero_sets_equal"])
 
+    # Converted-source completeness: a missing converted file is itself a failure.
     conv_report = None
+    A.true("converted source provided", converted is not None)
     if converted is not None:
         conv_report = compare_converted(src, converted)
-        A.eq("converted vs original: total mismatches", 0, conv_report.get("total_mismatches", -1))
+        A.eq("converted vs original: row counts equal", True, conv_report["row_counts_equal"])
+        A.eq("converted vs original: original duplicate keys == 0", 0, conv_report["original_duplicate_keys"])
+        A.eq("converted vs original: converted duplicate keys == 0", 0, conv_report["converted_duplicate_keys"])
+        A.eq("converted vs original: original-only keys == 0", 0, conv_report["original_only_keys"])
+        A.eq("converted vs original: converted-only keys == 0", 0, conv_report["converted_only_keys"])
+        A.eq("converted vs original: every key matched exactly once", len(src), conv_report["exact_matched_keys"])
+        A.true("converted vs original: complete key coverage", conv_report["complete_key_coverage"])
+        A.eq("converted vs original: value mismatches == 0 (after complete key match)", 0,
+             conv_report["total_mismatches"] if conv_report["total_mismatches"] is not None
+             else "NOT_COMPARED_INCOMPLETE_KEYS")
+
+    urls = corner_url_completeness(src)
+    A.eq("source URLs: missing red-corner (f_1_url) == 0", 0, urls["missing_red_urls"])
+    A.eq("source URLs: missing blue-corner (f_2_url) == 0", 0, urls["missing_blue_urls"])
+    A.eq("source URLs: bouts with any missing corner URL == 0", 0, urls["affected_bouts"])
 
     method_non_null = sum(1 for f in db["fights"] if f.get("method") is not None)
     miss = gsum["physical_unavailable_rows"]
@@ -886,6 +961,7 @@ def reconcile(original: pd.DataFrame, converted: Optional[pd.DataFrame],
                           "name_url_pairs": ident["name_url_pairs"]},
         "bout_reconciliation": bouts,
         "converted_vs_original": conv_report,
+        "corner_url_completeness": urls,
         "fight_payload_summary": fsum,
         "fighter_payload_summary": gsum,
         "fighters_by_source_url": {
@@ -901,8 +977,13 @@ def reconcile(original: pd.DataFrame, converted: Optional[pd.DataFrame],
         },
         "db_vs_source_physicals": phys_cmp,
         "identity_exceptions": identity,
-        "payload_hashes": {"fights": stable_hash(fight_payload),
-                           "fighters": stable_hash(fighter_payload)},
+        "payload_hashes": ({"fights": stable_hash(fight_payload),
+                            "fighters": stable_hash(fighter_payload)}
+                           if A.failed == 0 else None),
+        "migration_ready": A.failed == 0,
+        "readiness_note": ("all reconciliation assertions passed (dry run only; no migration is "
+                           "authorised by this report)" if A.failed == 0 else
+                           "NOT READY: reconciliation failed; payloads and hashes withheld"),
         "assertions": A.items,
         "assertion_totals": {"pass": sum(1 for i in A.items if i["status"] == "PASS"),
                              "warn": A.warned, "fail": A.failed},
@@ -911,10 +992,11 @@ def reconcile(original: pd.DataFrame, converted: Optional[pd.DataFrame],
 
 def run(original_path: str, converted_path: str, conn,
         expected_hashes: Optional[Dict[str, str]] = None,
-        expected: Optional[Dict[str, Any]] = None,
-        require_hash_match: bool = True) -> Dict[str, Any]:
+        expected: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """``expected_hashes`` only changes WHICH digests are pinned (test fixtures);
+    a mismatch always aborts and every validation below always runs."""
     hashes = verify_hashes(original_path, converted_path, expected_hashes)
-    if require_hash_match and not hashes["all_match"]:
+    if not hashes["all_match"]:
         raise ReconcileError("source file hash mismatch: " + json.dumps(
             {k: hashes[k]["match"] for k in ("original", "converted")}))
     try:
@@ -946,15 +1028,21 @@ def render_text(rep: Dict[str, Any]) -> str:
     t = rep["assertion_totals"]
     lines = [f"{rep['ticket']} {rep['mode']}  read_only={rep['read_only_mode']}",
              f"assertions: {t['pass']} PASS / {t['warn']} WARN / {t['fail']} FAIL",
-             f"payload hashes: fights={rep['payload_hashes']['fights'][:16]}... "
-             f"fighters={rep['payload_hashes']['fighters'][:16]}..."]
+             (f"payload hashes: fights={rep['payload_hashes']['fights'][:16]}... "
+              f"fighters={rep['payload_hashes']['fighters'][:16]}..." if rep["payload_hashes"]
+              else "payload hashes: WITHHELD (reconciliation failed)"),
+             f"migration_ready={rep['migration_ready']}"]
     for a in rep["assertions"]:
         if a["status"] != "PASS":
             lines.append(f"  {a['status']}: {a['name']} expected={a['expected']} observed={a['observed']}")
     return "\n".join(lines)
 
 
-def main(argv: Optional[Iterable[str]] = None) -> int:
+def main(argv: Optional[Iterable[str]] = None, *, engine=None,
+         expected_hashes: Optional[Dict[str, str]] = None,
+         expected: Optional[Dict[str, Any]] = None) -> int:
+    """Keyword-only ``engine``/``expected_hashes``/``expected`` exist for tests;
+    the command line never sets them (production pins and B2-A expectations apply)."""
     ap = argparse.ArgumentParser(description="FTR-01B2-1 read-only source reconciliation")
     ap.add_argument("--original", required=True)
     ap.add_argument("--converted", required=True)
@@ -962,9 +1050,13 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     args = ap.parse_args(list(argv) if argv is not None else None)
     try:
         from sqlalchemy import create_engine
-        engine = create_engine(_database_url(), pool_pre_ping=True)
-        with engine.connect() as conn:
-            rep = run(args.original, args.converted, conn, expected=B2A_EXPECTED)
+        eng = engine
+        if eng is None:
+            eng = create_engine(_database_url(), pool_pre_ping=True)
+            expected = B2A_EXPECTED
+        with eng.connect() as conn:
+            rep = run(args.original, args.converted, conn,
+                      expected_hashes=expected_hashes, expected=expected)
     except ReconcileError as exc:
         print(f"BLOCKED: {exc}", file=sys.stderr)
         return 2

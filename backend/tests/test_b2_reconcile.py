@@ -446,3 +446,211 @@ def test_module_contains_no_write_path():
     assert not re.search(r'"\s*(INSERT|UPDATE|DELETE|ALTER|DROP|TRUNCATE|CREATE)\b', src, re.I)
     assert "method" not in b2.FIGHTER_SQL.split("FROM")[0]
     assert "latest_features" not in b2.FIGHT_SQL + b2.FIGHTER_SQL
+
+
+# =========================================================================== #
+# R1 — completeness corrections (converted keys, per-corner URLs, clocks)     #
+# =========================================================================== #
+import json  # noqa: E402
+
+
+def three_rows():
+    return [
+        bout("2020-01-01", "A", "B", r_url="u/a", b_url="u/b"),
+        bout("2020-02-01", "C", "D", r_url="u/c", b_url="u/d", result="Decision", details="Unanimous", ft="5:00", fr=3),
+        bout("2020-03-01", "E", "F", r_url="u/e", b_url="u/f", result="Submission", details="Armbar"),
+    ]
+
+
+def cli(tmp_path, rows, *, edit_orig=None, edit_conv=None, seed_rows=None, hashes=None):
+    """Run the real CLI entry point on temp CSVs + a disposable SQLite DB."""
+    orig, conv, s = write_csvs(tmp_path, rows)
+    if edit_orig:
+        d = pd.read_csv(orig); edit_orig(d); d.to_csv(orig, index=False)
+    if edit_conv:
+        d = pd.read_csv(conv); res = edit_conv(d); d = d if res is None else res; d.to_csv(conv, index=False)
+    engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    base = src_df(seed_rows if seed_rows is not None else rows)
+    with engine.connect() as c:
+        names = sorted({n for r in seed_rows or rows for n in (r["f_1_name"], r["f_2_name"])})
+        seed(c, base, names)
+    h = hashes or {"original": b2.sha256_file(orig), "converted": b2.sha256_file(conv)}
+    out = tmp_path / "rep.json"
+    code = b2.main(["--original", orig, "--converted", conv, "--out", str(out)],
+                   engine=engine, expected_hashes=h)
+    rep = json.loads(out.read_text()) if out.exists() else None
+    return code, rep
+
+
+def failed(rep):
+    return {a["name"] for a in rep["assertions"] if a["status"] == "FAIL"}
+
+
+def test_cli_clean_run_exit_0(tmp_path):
+    code, rep = cli(tmp_path, three_rows())
+    assert code == 0 and rep["migration_ready"] and rep["payload_hashes"]
+    assert rep["converted_vs_original"]["complete_key_coverage"]
+    assert rep["converted_vs_original"]["exact_matched_keys"] == 3
+
+
+def test_cli_clean_reordered_converted_still_passes(tmp_path):
+    code, rep = cli(tmp_path, three_rows(), edit_conv=lambda d: d.iloc[::-1].reset_index(drop=True))
+    assert code == 0 and rep["converted_vs_original"]["total_mismatches"] == 0
+
+
+def test_cli_codex_regression_duplicate_replaces_bout(tmp_path):
+    """Right row count, one bout replaced by a duplicate of another: must NOT pass."""
+    def dup(d):
+        d.iloc[2] = d.iloc[0]
+    code, rep = cli(tmp_path, three_rows(), edit_conv=dup)
+    c = rep["converted_vs_original"]
+    assert code == 1
+    assert c["row_counts_equal"] and c["rows_converted"] == 3
+    assert c["converted_duplicate_keys"] == 1 and c["original_only_keys"] == 1
+    assert c["exact_matched_keys"] == 1 and not c["complete_key_coverage"]   # dup key not matched once
+    assert c["value_comparison"] == "SKIPPED_INCOMPLETE_KEY_COVERAGE" and c["total_mismatches"] is None
+    assert rep["payload_hashes"] is None and not rep["migration_ready"]
+    assert {"converted vs original: converted duplicate keys == 0",
+            "converted vs original: original-only keys == 0",
+            "converted vs original: complete key coverage"} <= failed(rep)
+
+
+def test_cli_original_duplicate_key(tmp_path):
+    rows = three_rows() + [three_rows()[0]]
+    code, rep = cli(tmp_path, rows, seed_rows=three_rows())      # DB has a unique constraint
+    assert code == 1
+    assert rep["converted_vs_original"]["original_duplicate_keys"] == 1
+    assert "converted vs original: original duplicate keys == 0" in failed(rep)
+
+
+def test_cli_converted_only_key(tmp_path):
+    def rename(d):
+        d.loc[2, "b_name"] = "Stranger"
+    code, rep = cli(tmp_path, three_rows(), edit_conv=rename)
+    c = rep["converted_vs_original"]
+    assert code == 1 and c["converted_only_keys"] == 1 and c["original_only_keys"] == 1
+    assert "converted vs original: converted-only keys == 0" in failed(rep)
+
+
+def test_cli_extra_converted_row_is_converted_only(tmp_path):
+    def extra(d):
+        return pd.concat([d, d.iloc[[0]].assign(date="2030-01-01")], ignore_index=True)
+    code, rep = cli(tmp_path, three_rows(), edit_conv=extra)
+    c = rep["converted_vs_original"]
+    assert code == 1 and not c["row_counts_equal"] and c["converted_only_keys"] == 1
+
+
+def test_cli_reversed_corners_in_converted(tmp_path):
+    def swap(d):
+        d.loc[0, ["r_name", "b_name"]] = d.loc[0, ["b_name", "r_name"]].values
+    code, rep = cli(tmp_path, three_rows(), edit_conv=swap)
+    c = rep["converted_vs_original"]
+    assert code == 1 and c["reversed_corner_keys"] == 1 and not c["complete_key_coverage"]
+
+
+def test_cli_identical_keys_one_wrong_field(tmp_path):
+    def wrong(d):
+        d.loc[1, "winner"] = "D"
+    code, rep = cli(tmp_path, three_rows(), edit_conv=wrong)
+    c = rep["converted_vs_original"]
+    assert code == 1 and c["complete_key_coverage"] and c["total_mismatches"] == 1
+    assert c["mismatches"]["winner"] == 1 and c["samples_value_mismatch"][0]["column"] == "winner"
+
+
+def test_hash_override_cannot_bypass_validation(tmp_path):
+    def dup(d):
+        d.iloc[2] = d.iloc[0]
+    # Fixture hashes are made to match the bad file; validation must still fail.
+    code, rep = cli(tmp_path, three_rows(), edit_conv=dup)
+    assert rep["hashes"]["all_match"] is True and code == 1
+
+
+def test_wrong_hash_pin_is_blocked_exit_2(tmp_path):
+    code, rep = cli(tmp_path, three_rows(), hashes={"original": "0" * 64, "converted": "0" * 64})
+    assert code == 2 and rep is None
+
+
+def test_production_hash_pins_unchanged():
+    assert b2.EXPECTED_HASHES == {
+        "original": "09d939da18ad9192cfb9fd3d061812c89f01840557284e99f6193db5f533d100",
+        "converted": "96ec2ac310378b181dfd5d9eae2b8116aeba0e3ace5d24fef050b326d0fcb80d"}
+
+
+def test_compare_converted_never_drops_or_intersects():
+    s = src_df(three_rows())
+    conv = pd.DataFrame({"date": s["event_date"], "winner": s["winner"], "r_name": s["f_1_name"],
+                         "r_url": s["f_1_url"], "b_name": s["f_2_name"], "b_url": s["f_2_url"],
+                         "num_rounds": s["num_rounds"], "title_fight": s["title_fight"],
+                         "weight_class": s["weight_class"], "gender": s["gender"], "result": s["result"],
+                         "result_details": s["result_details"], "finish_round": s["finish_round"],
+                         "finish_time": s["finish_time"]})
+    assert b2.compare_converted(s, conv)["complete_key_coverage"]
+    bad = pd.concat([conv.iloc[[0, 0, 1]]], ignore_index=True)       # 3 rows, 2 distinct keys
+    r = b2.compare_converted(s, bad)
+    assert not r["complete_key_coverage"] and r["exact_matched_keys"] == 1 and r["total_mismatches"] is None
+
+
+# ---- per-corner URLs ------------------------------------------------------- #
+
+@pytest.mark.parametrize("col,bad,side", [
+    ("f_1_url", NAN, "missing_red_urls"), ("f_2_url", NAN, "missing_blue_urls"),
+    ("f_1_url", "", "missing_red_urls"), ("f_2_url", "   ", "missing_blue_urls"),
+    ("f_1_url", "0", "missing_red_urls"),
+])
+def test_cli_missing_corner_url_fails_even_if_fighter_has_other_valid_bout(tmp_path, col, bad, side):
+    rows = three_rows() + [bout("2021-01-01", "A", "B", r_url="u/a", b_url="u/b", fight_url="x")]
+    rows[0][col] = bad                     # fighter A/B still has a valid URL in bout 4
+    code, rep = cli(tmp_path, rows)
+    u = rep["corner_url_completeness"]
+    assert code == 1 and u[side] == 1 and u["affected_bouts"] == 1
+    assert len(u["samples"]) == 1 and rep["payload_hashes"] is None and not rep["migration_ready"]
+    assert "source URLs: bouts with any missing corner URL == 0" in failed(rep)
+
+
+def test_missing_url_is_never_inferred_in_payload():
+    rows = three_rows()
+    rows[0]["f_1_url"] = "  "
+    s = src_df(rows)
+    payload, _ = b2.build_fight_payload(s, {0: 1, 1: 2, 2: 3}, "p")
+    assert payload[1]["r_source_fighter_url"] is None and payload[1]["b_source_fighter_url"] == "u/b"
+
+
+def test_complete_urls_and_identity_fixtures_still_ok():
+    s = src_df(identity_rows())
+    u = b2.corner_url_completeness(s)
+    assert (u["missing_red_urls"], u["missing_blue_urls"], u["affected_bouts"]) == (0, 0, 0)
+    _, _, fighters, ident = fighters_of(identity_rows())
+    payload, summ = b2.build_fighter_payload(
+        db_fighter_rows(["Bruno Silva", "Montserrat Rendon", "Montse Rendon"]), fighters, ident, "p")
+    assert summ["held_rows"] == 1 and summ["shared_url_flagged_rows"] == 2 and len(payload) == 2
+
+
+# ---- strict clocks --------------------------------------------------------- #
+
+@pytest.mark.parametrize("clock,secs", [("0:00", 0), ("1:59", 119), ("5:00", 300), ("8:00", 480),
+                                         ("15:49", 949)])
+def test_valid_clocks(clock, secs):
+    assert b2.parse_clock(clock) == secs
+
+
+@pytest.mark.parametrize("clock", ["1:60", "1:99", "0:999", "abc", "1:5", "1:", ":30", "-1:30", "1:30:00", "1.5"])
+def test_invalid_clocks_rejected(clock):
+    assert b2.parse_clock(clock) is None
+
+
+def test_malformed_clock_with_matching_duration_still_fails(tmp_path):
+    rows = three_rows()
+    rows[0]["finish_time"] = "1:99"
+    rows[0]["fight_duration_minutes"] = 159 / 60          # duration "agrees" with the bad clock
+    code, rep = cli(tmp_path, rows)
+    assert code == 1 and rep["fight_payload_summary"]["unparseable_finish_time"] == 1
+    assert "finish_time all parseable" in failed(rep)
+
+
+def test_long_historical_clock_is_not_an_error(tmp_path):
+    rows = three_rows()
+    rows[0].update(result="Decision", result_details="Unanimous", finish_time="8:00",
+                   num_rounds=1, fight_duration_minutes=8.0)
+    code, rep = cli(tmp_path, rows)
+    assert code == 0 and rep["fight_payload_summary"]["finish_time_over_300s"] == 1

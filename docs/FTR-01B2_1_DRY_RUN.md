@@ -4,7 +4,7 @@
 **Run date:** 2026-12-05  **Mode:** strict read-only. No database write, no schema change, no migration, no input-file change.
 **Labels:** **OBSERVED** (this run) · **PROPOSED** · **DECISION** (needs a human).
 
-Deliverables: `backend/scripts/b2_reconcile.py` (tool) · `backend/tests/test_b2_reconcile.py` (45 tests) · this document.
+Deliverables: `backend/scripts/b2_reconcile.py` (tool) · `backend/tests/test_b2_reconcile.py` (81 tests after R1) · this document.
 
 ---
 
@@ -22,7 +22,7 @@ Exit 0 = all assertions PASS · 1 = a FAIL · 2 = BLOCKED (inputs/DB unavailable
 3. **No write path.** Every statement goes through `run_select`, which accepts one `SELECT`/`SHOW` only (tests prove `INSERT/UPDATE/DELETE/ALTER/DROP/TRUNCATE`, multi-statement and CTE-delete strings are rejected, and a static test scans the module). It selects explicit columns only: **never `latest_features`**, and `method` is read only to count non-NULLs.
 4. Reconciles bouts on `(date, r_name, b_name)`, requiring exact one-to-one, with winner / weight_class guards; detects unmatched (both sides), duplicate (source and DB), reversed-corner, ambiguous and double-claimed rows.
 5. Builds the **proposed** additive payloads (fights, fighters) in memory only, with stable SHA-256 payload hashes (canonical JSON, order-independent, verified identical across two real runs).
-6. Emits 48 explicit PASS/WARN/FAIL assertions with expected (B2-A) vs observed values.
+6. Emits explicit PASS/WARN/FAIL assertions (59 on the real data after R1; 48 before) with expected (B2-A) vs observed values.
 
 Source NA handling uses pandas' **default** NA tokens, as the converter and B2-A did (see §4 item 1).
 
@@ -122,4 +122,46 @@ No B2-A claim was contradicted.
 
 ## 7. Safety statement
 
-No INSERT/UPDATE/DELETE/ALTER, no migration, no commit, and no file in `models/`, `src/`, `backend/intelligence/` or `backend/db/` was modified. The two source CSVs were opened read-only (hash unchanged by construction). The full backend suite (**768 passed**: 723 prior + 45 new) and the 25 prediction-isolation tests pass.
+No INSERT/UPDATE/DELETE/ALTER, no migration, no commit, and no file in `models/`, `src/`, `backend/intelligence/` or `backend/db/` was modified. The two source CSVs were opened read-only (hash unchanged by construction). The full backend suite (**804 passed** after R1; 768 at the first B2-1 commit) and the 25 prediction-isolation tests pass.
+
+---
+
+## 8. R1 corrections (FTR-01B2-1-R1) — independent review findings
+
+Codex Cloud confirmed the read-only transaction control, SELECT-only SQL, prediction isolation and the original fixtures, and reported three defects. All three are fixed; **no database, schema, model, intelligence or source-file change, and no B2-2 work.**
+
+### 8.1 P1 — converted CSV completeness (`compare_converted`)
+- **Defect (reproduced by Codex, and by my regression test):** `drop_duplicates()` plus an index intersection compared only the keys present on both sides. 3 original bouts with 1 converted bout replaced by a duplicate of another gave 2 aligned keys, 0 value mismatches, exit 0.
+- **Fix:** the natural key `(date, red name, blue name)` is reconciled completely *before* any value is compared. The report now records original/converted duplicate keys, original-only and converted-only keys, reversed-corner keys (informational), exact matched key count, row counts and `complete_key_coverage`. Values for the 13 mapped columns are compared only when the key sets form a bijection; otherwise `value_comparison = SKIPPED_INCOMPLETE_KEY_COVERAGE` and the mismatch total is `null` (which fails its assertion, never "0").
+- **Assertions added (each FAIL on any discrepancy):** converted source provided · row counts equal · original duplicate keys == 0 · converted duplicate keys == 0 · original-only == 0 · converted-only == 0 · every key matched exactly once (= source bout count) · complete key coverage · value mismatches == 0.
+- **Readiness:** when any assertion fails the report sets `migration_ready = false`, withholds `payload_hashes` (`null`) and prints `NOT READY`. A passing report is labelled a dry run that authorises nothing.
+
+### 8.2 P2 — per-corner fighter URL
+- **Defect:** the name→URL inventory resolved a fighter from *another* bout, so a bout with a null corner URL still passed.
+- **Fix:** `corner_url_completeness` checks every bout for a valid non-empty URL on **both** `f_1_url` and `f_2_url`. Empty, whitespace-only and placeholder tokens (`0`, `nan`, `none`, `null`, `n/a`, `na`) count as missing and become `null` in the payload; nothing is inferred from names, other bouts, divisions or statistics, and no identity repair is attempted. Reported: missing red, missing blue, affected bouts, ≤5 samples.
+- **Assertions added:** missing red == 0 · missing blue == 0 · bouts with any missing corner URL == 0. Bruno Silva (held), Rendon (both rows kept, shared URL) and URL-as-identity behave exactly as before (fixtures retained).
+
+### 8.3 P2 — strict finish clock (`parse_clock`)
+- **Defect:** `parse_clock("1:99")` returned 159, and a matching duration let it pass the duration check.
+- **Fix:** strict `m:ss`: minutes 1–3 digits, seconds exactly two digits in `00–59`. `1:60`, `1:99`, `0:999`, `1:5`, `abc`, `-1:30`, `1:30:00` return `None`. A non-null malformed clock fails the existing `finish_time all parseable` assertion. No five-minute cap: `5:00`, `8:00`, `15:49` and the 32 clocks over 300 s remain valid and are still reported.
+
+### 8.4 Gate and exit codes
+`main()` returns **0** complete/valid · **1** any failed assertion · **2** blocked (hash pin mismatch, missing `DATABASE_URL`, DB error). The `engine`/`expected_hashes` keyword arguments exist only for tests; the command line never sets them, the production pins in `EXPECTED_HASHES` are unchanged (a test pins their literal values), and the former `require_hash_match=False` bypass was **removed**. Tests drive the real CLI entry point with temporary CSVs and a disposable SQLite DB, including a case where fixture hashes are overridden to match a bad converted file (still exit 1).
+
+### 8.5 Tests
+81 B2 tests (45 + 36 new): the Codex regression (duplicate-replaces-bout → exit 1), original duplicate, converted duplicate, original-only, converted-only, extra row, reversed corners, identical keys with one wrong field, clean *reordered* converted (exit 0), missing/empty/whitespace/placeholder URLs on either corner while the fighter has another valid bout, Bruno/Rendon fixtures, valid and invalid clocks, malformed clock with a matching duration (exit 1), long historical clock (exit 0), hash override cannot bypass validation, wrong pin → exit 2. Full backend suite **804 passed**; profile tests **446 passed**; prediction isolation **25 passed**.
+
+### 8.6 Real-data rerun (Supabase, `transaction_read_only=on`, 2 consecutive runs)
+| Item | Result |
+|---|---|
+| Assertions | **59 PASS / 0 WARN / 0 FAIL** (was 48; +11 completeness and URL assertions), exit 0 |
+| Source SHA-256 (both) | match the pins |
+| Bouts matched | 8,231 / 8,231; unmatched/ambiguous/duplicate/reversed 0 |
+| Converted keys | exact matched 8,231 · original duplicates 0 · converted duplicates 0 · original-only 0 · converted-only 0 · reversed 0 · complete coverage **true** · value mismatches 0 |
+| Corner URLs | missing red 0 · missing blue 0 · affected bouts 0 |
+| Finish clocks | malformed 0 · over 300 s 32 · duration mismatches 0 · result category UNKNOWN 0 |
+| DB | fights 8,231 · fighters 2,615 · `fights.method` non-NULL 0 · `predictions_log` 9 · read-only transaction verified; zero writes |
+| **Fights payload hash** | `26d032a55efe3948a3a233c4f5d5879b10c0473b84f1836784d7ba0c8ab429fe` — **unchanged** |
+| **Fighters payload hash** | `1c9dfb629b6ed3c4ab3b6be85c085cf99506c831f6badd0c73fc97edbfd6061b` — **unchanged** |
+
+The hashes are unchanged because R1 only added validation; payload semantics did not change (clean URLs, clocks and keys were already valid in the real data). **No new data exceptions** were found.
