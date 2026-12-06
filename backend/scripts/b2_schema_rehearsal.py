@@ -41,7 +41,7 @@ ALL_TABLES = ["fighters", "fights", "events", "event_fights", "predictions_log",
 
 def admin_engine(environ: Optional[Dict[str, str]] = None):
     env = dict(os.environ) if environ is None else environ
-    url = b2s.validate_admin_url(env.get(b2s.ENV_VAR), env)
+    url = b2s.validate_admin_url(env.get(b2s.ENV_VAR), env)      # no query params, loopback spelling, not protected
     return create_engine(url, isolation_level="AUTOCOMMIT"), url
 
 
@@ -51,15 +51,29 @@ def _guard_name(name: str) -> str:
     return name
 
 
-def create_disposable_db(admin, admin_url, prefix: str = "sciphr_rehearsal") -> Any:
+def _verify_admin(admin, name: str, environ: Optional[Dict[str, str]]) -> None:
+    """Runs BEFORE any CREATE/DROP: URL gate on the engine actually passed in, the
+    effective server identity and the locality proof on the maintenance connection."""
+    env = dict(os.environ) if environ is None else environ
+    _guard_name(name)
+    b2s.validate_admin_url(admin.url.render_as_string(hide_password=False), env)
+    # the database about to be created/dropped must not be a protected one either
+    b2s.validate_target_url(admin.url.set(database=name).render_as_string(hide_password=False), env)
+    with admin.connect() as c:
+        b2s.verify_effective_server(c, require_disposable_db=False)
+
+
+def create_disposable_db(admin, admin_url, prefix: str = "sciphr_rehearsal",
+                         environ: Optional[Dict[str, str]] = None) -> Any:
     name = _guard_name(f"{prefix}_{secrets.token_hex(4)}")
+    _verify_admin(admin, name, environ)                              # nothing is created before this passes
     with admin.connect() as c:
         c.execute(text(f'CREATE DATABASE "{name}"'))
-    return name, admin_url.set(database=name)
+    return name, admin.url.set(database=name)
 
 
-def drop_disposable_db(admin, name: str) -> None:
-    _guard_name(name)
+def drop_disposable_db(admin, name: str, environ: Optional[Dict[str, str]] = None) -> None:
+    _verify_admin(admin, name, environ)                              # nothing is dropped before this passes
     with admin.connect() as c:
         c.execute(text("SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
                        "WHERE datname = :n AND pid <> pg_backend_pid()"), {"n": name})
@@ -250,7 +264,7 @@ def behaviour_checks(engine) -> Dict[str, bool]:
 
 def run_rehearsal(environ: Optional[Dict[str, str]] = None, keep: bool = False) -> Dict[str, Any]:
     admin, admin_url = admin_engine(environ)
-    name, url = create_disposable_db(admin, admin_url)
+    name, url = create_disposable_db(admin, admin_url, environ=environ)
     engine = None
     rep: Dict[str, Any] = {"database": name, "steps": {}}
     try:
@@ -267,7 +281,10 @@ def run_rehearsal(environ: Optional[Dict[str, str]] = None, keep: bool = False) 
             c.rollback()
         rep["steps"]["A_B_C"] = {"server": ident, "row_counts": counts,
                                  "table_digests": {t: sums0[t]["table_digest"] for t in sums0}}
-        rep["steps"]["D_forward"] = b2s.apply_forward(engine)                         # D
+        rep["steps"]["D_forward"] = b2s.apply_forward(engine, environ=environ)        # D
+        with engine.connect() as c:
+            rep["steps"]["D_forward_state"] = b2s.inspect_state(c)
+            c.rollback()
         with engine.connect() as c:                                                   # E
             snap1 = snapshot(c)
             sums1 = full_checksums(c, snap1, new_by_table)
@@ -290,9 +307,11 @@ def run_rehearsal(environ: Optional[Dict[str, str]] = None, keep: bool = False) 
             "legacy_row_checksums_identical": all(sums0[t]["per_row"] == sums1[t]["per_row"] for t in sums0),
             "no_row_rewritten_xmin_ctid_identical": all(sums0[t]["physical"] == sums1[t]["physical"] for t in sums0),
             "untouched_tables_identical": all(snap0[t] == snap1[t] for t in m["protected_untouched_tables"]),
+            "b2_dependents_are_exactly_the_manifest_indexes": rep["steps"]["D_forward_state"]["owned_dependents"] == sorted(
+                f"{i['table']}.{i['columns'][0]}->index {i['name']}" for i in m["new_indexes"]),
             "behaviour": behaviour_checks(engine),
         }
-        rep["steps"]["G_rollback"] = b2s.apply_rollback(engine)                       # G
+        rep["steps"]["G_rollback"] = b2s.apply_rollback(engine, environ=environ)      # G
         with engine.connect() as c:                                                   # H
             snap2 = snapshot(c)
             sums2 = full_checksums(c, snap2, {})
@@ -303,7 +322,7 @@ def run_rehearsal(environ: Optional[Dict[str, str]] = None, keep: bool = False) 
             "no_row_rewritten_xmin_ctid_identical": all(sums0[t]["physical"] == sums2[t]["physical"] for t in sums0),
             "table_digests_identical": {t: sums0[t]["table_digest"] == sums2[t]["table_digest"] for t in sums0},
         }
-        rep["steps"]["I_reapply"] = b2s.apply_forward(engine)                         # I
+        rep["steps"]["I_reapply"] = b2s.apply_forward(engine, environ=environ)                         # I
         with engine.connect() as c:
             snap3 = snapshot(c)
             c.rollback()
@@ -324,7 +343,7 @@ def run_rehearsal(environ: Optional[Dict[str, str]] = None, keep: bool = False) 
         if engine is not None:
             engine.dispose()
         if not keep:
-            drop_disposable_db(admin, name)
+            drop_disposable_db(admin, name, environ=environ)
         admin.dispose()
 
 
@@ -336,7 +355,7 @@ def _all_true(rep: Dict[str, Any]) -> bool:
                          st["I_reapply"]["after"] == "APPLIED"]
     for step in ("E_verify", "H_verify", "I_verify"):
         for k, v in st[step].items():
-            if k in ("indexes_added", "constraints_added"):
+            if k in ("indexes_added", "constraints_added", "D_forward_state"):
                 continue
             checks += list(v.values()) if isinstance(v, dict) else [v]
     return all(c is True for c in checks)

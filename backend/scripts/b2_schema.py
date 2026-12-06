@@ -31,10 +31,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 import re
+import secrets
+import shutil
 import sys
+import tempfile
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import create_engine, text
@@ -83,36 +87,76 @@ def load_sql(direction: str, manifest: Optional[Dict[str, Any]] = None) -> str:
 # --------------------------------------------------------------------------- #
 # Target guards                                                               #
 # --------------------------------------------------------------------------- #
+#
+# Design.  A URL that says "localhost" proves nothing: it can be a port-forward or
+# SSH tunnel to a production server, a libpq query parameter (host=, hostaddr=,
+# service=, ...) can reroute it, and the environment (PGHOSTADDR, PGSERVICE, ...)
+# can override it.  So the safety decision is split in three:
+#   1. URL hygiene   - no query parameters at all, loopback spelling, disposable
+#                      database name, not equal (under host/port normalisation)
+#                      to any protected URL.
+#   2. Effective     - after connecting, ask the SERVER which database it is and
+#      identity        which address accepted us; both must be disposable/loopback.
+#   3. Locality      - prove the server shares THIS machine's filesystem: write a
+#      proof           random nonce file into a private local temp directory and
+#                      make the server read it back with pg_read_file().  A remote
+#                      server behind a tunnel cannot read the file, so it is refused.
+# Every mutation entry point (apply_forward, apply_rollback, _run, and the
+# harness's CREATE/DROP DATABASE) runs 1-3 itself; none relies on its caller.
+
+PROTECTED_ENV_VARS = ("DATABASE_URL", "SCIPHR_PROTECTED_DATABASE_URL")
+LOOPBACK_ADDRS = frozenset({"127.0.0.1", "::1"})
+
+
+def _host_class(host: Optional[str]) -> str:
+    """Collapse every spelling of the local machine to one identity."""
+    h = (host or "").strip().strip("[]").lower()
+    if h == "localhost":
+        return "loopback"
+    try:
+        return "loopback" if ipaddress.ip_address(h).is_loopback else h
+    except ValueError:
+        return h
+
+
+def _identity(u: URL):
+    return (_host_class(u.host), u.port or 5432, u.database)
+
 
 def _check_common(url_text: Optional[str], environ: Dict[str, str]) -> URL:
-    if not url_text or not url_text.strip():
+    if not url_text or not str(url_text).strip():
         raise TargetRefused(f"no target database specified (set {ENV_VAR})")
-    low = url_text.lower()
+    low = str(url_text).lower()
     for bad in FORBIDDEN_SUBSTRINGS:
         if bad in low:
             raise TargetRefused(f"target looks like a hosted/production database ({bad!r}); refused")
     try:
-        u = make_url(url_text)
+        u = make_url(str(url_text))
     except Exception as exc:                                  # noqa: BLE001
         raise TargetRefused(f"unparseable database URL ({type(exc).__name__})") from None
     if not u.drivername.startswith("postgresql"):
         raise TargetRefused(f"only PostgreSQL targets are allowed, got {u.drivername!r}")
-    if (u.host or "") not in LOOPBACK_HOSTS:
+    if u.query or "?" in str(url_text):
+        raise TargetRefused("URL query parameters are not allowed (libpq host/hostaddr/service/options "
+                            "overrides can re-route the connection); refused")
+    if (u.host or "") not in LOOPBACK_HOSTS or "," in (u.host or ""):
         raise TargetRefused("target host is not loopback (127.0.0.1/localhost/::1); refused")
-    prod = environ.get("DATABASE_URL")
-    if prod:
+    mine = _identity(u)
+    for var in PROTECTED_ENV_VARS:
+        prot = environ.get(var)
+        if not prot:
+            continue
         try:
-            p = make_url(prod)
-            if (p.host, p.port, p.database) == (u.host, u.port, u.database):
-                raise TargetRefused("target equals DATABASE_URL; refused")
-        except TargetRefused:
-            raise
+            p = make_url(prot)
         except Exception:                                      # noqa: BLE001
-            pass
+            raise TargetRefused(f"{var} is set but unparseable; cannot prove the target differs; refused") from None
+        if p.drivername.startswith("postgres") and (_host_class(p.host), p.port or 5432) == mine[:2] \
+                and (p.database == mine[2] or not p.database or not mine[2]):
+            raise TargetRefused(f"target is the same database as {var} (host spelling is irrelevant); refused")
     return u
 
 
-def validate_target_url(url_text: Optional[str], environ: Optional[Dict[str, str]] = None) -> URL:
+def validate_target_url(url_text, environ: Optional[Dict[str, str]] = None) -> URL:
     """Strict gate for running the migration: loopback + disposable database name."""
     u = _check_common(url_text, dict(os.environ) if environ is None else environ)
     if not u.database or not DISPOSABLE_DB_RE.match(u.database):
@@ -120,7 +164,7 @@ def validate_target_url(url_text: Optional[str], environ: Optional[Dict[str, str
     return u
 
 
-def validate_admin_url(url_text: Optional[str], environ: Optional[Dict[str, str]] = None) -> URL:
+def validate_admin_url(url_text, environ: Optional[Dict[str, str]] = None) -> URL:
     """Gate for the rehearsal harness's server connection (used only to CREATE/DROP
     disposable databases): loopback PostgreSQL, any maintenance database name."""
     return _check_common(url_text, dict(os.environ) if environ is None else environ)
@@ -131,16 +175,61 @@ def target_from_env(environ: Optional[Dict[str, str]] = None) -> URL:
     return validate_target_url(env.get(ENV_VAR), env)
 
 
-def verify_connected_target(conn) -> Dict[str, Any]:
-    """Second line of defence: ask the server who it is before doing anything."""
+def guard_engine(engine, environ: Optional[Dict[str, str]] = None) -> URL:
+    """URL-level gate applied to any Engine handed to a mutation entry point."""
+    return validate_target_url(engine.url.render_as_string(hide_password=False), environ)
+
+
+def server_identity(conn) -> Dict[str, Any]:
     row = conn.execute(text("SELECT current_database(), inet_server_addr()::text, "
                             "current_setting('server_version')")).one()
     db, addr, ver = row
-    if not DISPOSABLE_DB_RE.match(db or ""):
-        raise TargetRefused(f"connected database {db!r} is not a disposable test database")
-    if addr is not None and addr.split("/")[0] not in LOOPBACK_HOSTS:
-        raise TargetRefused("server address is not loopback; refused")
     return {"database": db, "server_addr": addr, "server_version": ver}
+
+
+def _addr_is_loopback(addr: Optional[str]) -> bool:
+    if addr is None:                       # Unix-domain socket: necessarily local
+        return True
+    return addr.split("/")[0] in LOOPBACK_ADDRS
+
+
+# Hook (tests only): maps a local path to the path the server should read.  Identity by default.
+_server_path_for_proof = lambda p: p        # noqa: E731
+
+
+def prove_local_server(conn) -> None:
+    """Fail closed unless the server can read a random nonce file that exists only on THIS machine."""
+    d = tempfile.mkdtemp(prefix="sciphr_b2_nonce_")
+    nonce = secrets.token_hex(16)
+    path = os.path.join(d, "nonce.txt")
+    try:
+        with open(path, "w", encoding="ascii") as fh:
+            fh.write(nonce)
+        server_path = _server_path_for_proof(path).replace("\\", "/")
+        try:
+            got = conn.execute(text("SELECT pg_read_file(:p)"), {"p": server_path}).scalar()
+        except Exception:                                      # noqa: BLE001
+            raise TargetRefused("cannot prove the database server runs on this machine (local nonce file "
+                                "not readable by the server, or insufficient privilege); refused") from None
+        if got != nonce:
+            raise TargetRefused("server returned different content for the local nonce file; refused")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def verify_effective_server(conn, *, require_disposable_db: bool = True) -> Dict[str, Any]:
+    """Inspect the ACTUAL connection (not the URL) before any mutation."""
+    ident = server_identity(conn)
+    if require_disposable_db and not DISPOSABLE_DB_RE.match(ident["database"] or ""):
+        raise TargetRefused(f"connected database {ident['database']!r} is not a disposable test database")
+    if not _addr_is_loopback(ident["server_addr"]):
+        raise TargetRefused("server address is not loopback; refused")
+    prove_local_server(conn)
+    return ident
+
+
+def verify_connected_target(conn) -> Dict[str, Any]:
+    return verify_effective_server(conn, require_disposable_db=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -156,6 +245,48 @@ _REL_SQL = text(
     "JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = 'public' "
     "LEFT JOIN pg_indexes i ON i.schemaname = 'public' AND i.indexname = c.relname "
     "WHERE c.relname = ANY(:names)")
+
+
+_ATTR_SQL = text(
+    "SELECT a.attname, a.attidentity::text, a.attgenerated::text, a.attacl IS NOT NULL, "
+    "a.attoptions IS NOT NULL, a.attfdwoptions IS NOT NULL, a.attislocal, a.attinhcount, "
+    "(SELECT pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum) "
+    "FROM pg_attribute a WHERE a.attrelid = ('public.' || :t)::regclass AND a.attnum > 0 "
+    "AND NOT a.attisdropped AND a.attname = ANY(:cols)")
+_DEP_SQL = text(
+    "SELECT a.attname, pg_describe_object(d.classid, d.objid, d.objsubid), d.deptype::text "
+    "FROM pg_depend d JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid "
+    "WHERE d.refclassid = 'pg_class'::regclass AND d.refobjid = ('public.' || :t)::regclass "
+    "AND a.attname = ANY(:cols) AND NOT a.attisdropped ORDER BY 1, 2")
+
+
+def b2_column_findings(conn, manifest: Dict[str, Any]) -> Dict[str, Any]:
+    """Everything that hangs off the B2 columns, split into owned and UNOWNED.
+
+    Owned = exactly the manifest's two indexes on their one column.  Anything else that
+    depends on a B2 column (extra index, CHECK/FK/UNIQUE constraint, default expression,
+    view, trigger, statistics object, publication column list, sequence, ...) or any
+    non-plain column attribute (default, identity, generated, ACL, options, inheritance)
+    is UNOWNED: DROP COLUMN would delete it silently, so it makes the state INCONSISTENT.
+    """
+    owned = {(i["table"], i["columns"][0], f"index {i['name']}") for i in manifest["new_indexes"]}
+    issues: List[str] = []
+    dependents: List[str] = []
+    for table, cols in manifest["new_columns"].items():
+        names = [c["name"] for c in cols]
+        for (n, ident, gen, acl, opts, fdw, local, inh, default) in conn.execute(
+                _ATTR_SQL, {"t": table, "cols": names}).all():
+            for label, bad in (("default", default is not None), ("identity", ident not in ("", None)),
+                               ("generated", gen not in ("", None)), ("acl", acl), ("options", opts or fdw),
+                               ("inheritance", (not local) or inh != 0)):
+                if bad:
+                    issues.append(f"UNOWNED_COLUMN_ATTRIBUTE:{table}.{n}:{label}")
+        for n, desc, deptype in conn.execute(_DEP_SQL, {"t": table, "cols": names}).all():
+            if (table, n, desc) in owned and deptype == "a":
+                dependents.append(f"{table}.{n}->{desc}")
+            else:
+                issues.append(f"UNOWNED_DEPENDENCY:{table}.{n}:{desc}:{deptype}")
+    return {"issues": sorted(set(issues)), "owned_dependents": sorted(dependents)}
 
 
 def inspect_state(conn, manifest: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -200,6 +331,12 @@ def inspect_state(conn, manifest: Optional[Dict[str, Any]] = None) -> Dict[str, 
         got = idx_found.get(spec["name"])
         if got is not None and got != spec["indexdef"]:
             issues.append(f"INDEX_CONFLICT:{spec['name']}")
+    if not any(i.startswith("MISSING_TABLE") for i in issues):
+        findings = b2_column_findings(conn, m)
+        issues += findings["issues"]
+        owned_dependents = findings["owned_dependents"]
+    else:
+        owned_dependents = []
     total_new = sum(len(v) for v in m["new_columns"].values())
     n_cols = sum(len(v) for v in present.values())
     n_idx = len(idx_found)
@@ -213,7 +350,32 @@ def inspect_state(conn, manifest: Optional[Dict[str, Any]] = None) -> Dict[str, 
         status = "PARTIAL"
     return {"status": status, "issues": issues, "new_columns_present": n_cols,
             "new_columns_expected": total_new, "new_indexes_present": sorted(idx_found),
-            "present_by_table": present}
+            "owned_dependents": owned_dependents, "present_by_table": present}
+
+
+_FP_SQL = text(
+    "SELECT 'index', tablename || '.' || indexname || ' ' || indexdef FROM pg_indexes WHERE schemaname = 'public' "
+    "AND tablename = ANY(:t) AND NOT (indexname = ANY(:own)) "
+    "UNION ALL SELECT 'constraint', conrelid::regclass::text || '.' || conname || ' ' || pg_get_constraintdef(oid) "
+    "FROM pg_constraint WHERE conrelid = ANY(ARRAY['public.fighters'::regclass, 'public.fights'::regclass]) "
+    "UNION ALL SELECT 'trigger', tgrelid::regclass::text || '.' || tgname FROM pg_trigger "
+    "WHERE NOT tgisinternal AND tgrelid = ANY(ARRAY['public.fighters'::regclass, 'public.fights'::regclass]) "
+    "UNION ALL SELECT 'default', a.attrelid::regclass::text || '.' || a.attname || ' ' || pg_get_expr(d.adbin, d.adrelid) "
+    "FROM pg_attrdef d JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum "
+    "WHERE d.adrelid = ANY(ARRAY['public.fighters'::regclass, 'public.fights'::regclass]) "
+    "AND NOT (a.attname = ANY(:newcols)) "
+    "UNION ALL SELECT 'view', schemaname || '.' || viewname FROM pg_views WHERE schemaname = 'public' "
+    "ORDER BY 1, 2")
+
+
+def object_fingerprint(conn, manifest: Dict[str, Any]) -> List[Any]:
+    """Every index, constraint, trigger, default and view around the two tables EXCEPT the
+    B2-owned ones.  It must be identical before and after a migration step, so nothing can be
+    deleted or created implicitly."""
+    own = [i["name"] for i in manifest["new_indexes"]]
+    new_cols = [c["name"] for cols in manifest["new_columns"].values() for c in cols]
+    return [list(r) for r in conn.execute(_FP_SQL, {"t": manifest["touched_tables"], "own": own,
+                                                    "newcols": new_cols}).all()]
 
 
 _B2_DATA_SQL = "SELECT COUNT(*) FROM public.{t} WHERE {cond}"
@@ -233,13 +395,15 @@ def b2_data_rows(conn, manifest: Optional[Dict[str, Any]] = None) -> Dict[str, i
 # Apply                                                                       #
 # --------------------------------------------------------------------------- #
 
-def _run(engine, direction: str, *, allow_data_loss: bool = False) -> Dict[str, Any]:
+def _run(engine, direction: str, *, allow_data_loss: bool = False,
+         environ: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    guard_engine(engine, environ)                                 # URL-level gate, before any connection
     m = load_manifest()
     sql = load_sql(direction, m)                                  # hash-pinned
     want_before, want_after = (("LEGACY", "APPLIED") if direction == "up" else ("APPLIED", "LEGACY"))
     with engine.connect() as conn:
         with conn.begin():                                        # one transaction; rollback on any error
-            ident = verify_connected_target(conn)
+            ident = verify_effective_server(conn)                  # actual server identity + locality, pre-mutation
             def _require(st):
                 if st["status"] != want_before:
                     raise MigrationError(
@@ -255,7 +419,11 @@ def _run(engine, direction: str, *, allow_data_loss: bool = False) -> Dict[str, 
                 if any(held.values()):
                     raise MigrationError(f"rollback would delete B2 data {held}; pass --allow-data-loss "
                                          "only after taking a backup; nothing changed")
+            fp_before = object_fingerprint(conn, m)               # last look, still under the exclusive lock
             conn.exec_driver_sql(sql)
+            if object_fingerprint(conn, m) != fp_before:
+                raise MigrationError(f"{direction} would create or delete an object outside the B2 manifest; "
+                                     "transaction rolled back")
             after = inspect_state(conn, m)
             if after["status"] != want_after or after["issues"]:
                 raise MigrationError(f"post-{direction} verification failed: {after['status']} "
@@ -264,17 +432,21 @@ def _run(engine, direction: str, *, allow_data_loss: bool = False) -> Dict[str, 
             "migration": m["migration_id"], "version": m["version"]}
 
 
-def apply_forward(engine) -> Dict[str, Any]:
-    return _run(engine, "up")
+def apply_forward(engine, *, environ: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    return _run(engine, "up", environ=environ)
 
 
-def apply_rollback(engine, *, allow_data_loss: bool = False) -> Dict[str, Any]:
-    return _run(engine, "down", allow_data_loss=allow_data_loss)
+def apply_rollback(engine, *, allow_data_loss: bool = False,
+                   environ: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """``allow_data_loss`` only permits dropping POPULATED B2 columns; it never overrides the
+    ownership/dependency checks (those run first and make the state INCONSISTENT)."""
+    return _run(engine, "down", allow_data_loss=allow_data_loss, environ=environ)
 
 
-def status(engine) -> Dict[str, Any]:
+def status(engine, *, environ: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    guard_engine(engine, environ)
     with engine.connect() as conn:
-        ident = verify_connected_target(conn)
+        ident = verify_effective_server(conn)
         st = inspect_state(conn)
         conn.rollback()
     return {"target": ident, **st}
@@ -289,11 +461,11 @@ def main(argv: Optional[List[str]] = None, environ: Optional[Dict[str, str]] = N
         url = target_from_env(environ)
         engine = create_engine(url)
         if args.action == "status":
-            out = status(engine)
+            out = status(engine, environ=environ)
         elif args.action == "up":
-            out = apply_forward(engine)
+            out = apply_forward(engine, environ=environ)
         else:
-            out = apply_rollback(engine, allow_data_loss=args.allow_data_loss)
+            out = apply_rollback(engine, allow_data_loss=args.allow_data_loss, environ=environ)
         print(json.dumps(out, indent=2, default=str))
         return 0
     except MigrationError as exc:

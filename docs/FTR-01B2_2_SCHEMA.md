@@ -13,8 +13,8 @@
 | `backend/db/b2_migration/manifest.json` | version `b2-additive-1`, column/index inventory, expected legacy schema, SHA-256 (LF-normalised) of both SQL files |
 | `backend/scripts/b2_schema.py` | standalone runner (`status` / `up` / `down`), target guards, catalog state inspection |
 | `backend/scripts/b2_schema_rehearsal.py` | local rehearsal harness A–I (creates and drops its own disposable DB) |
-| `backend/tests/test_b2_schema_static.py` | 32 tests, no database |
-| `backend/tests/test_b2_schema_postgres.py` | 24 tests, **actual PostgreSQL only** |
+| `backend/tests/test_b2_schema_static.py` | 48 tests, no database |
+| `backend/tests/test_b2_schema_postgres.py` | 74 tests, **actual PostgreSQL only** |
 
 ## 2. Migration approach
 
@@ -144,3 +144,42 @@ Fail-closed cases (all on PostgreSQL, each asserts the schema snapshot is unchan
 - **UNRESOLVED — `models.py`:** deliberately unchanged because production does not yet have the columns; adding mapped columns is a post-migration step (otherwise `create_all`-based tests and any ORM `SELECT` would reference missing columns).
 - **UNRESOLVED — H12/H1/H2 final sign-off** carried from B2-1; H1 (Bruno Silva held) and H2 (Rendon rows kept, shared URL) are schema-compatible as designed (non-unique fighter URL index; per-bout URLs on `fights`).
 - **Remaining requirements for B2-3 (fights backfill):** approval of this schema; production gate and backup (§8); a backfill tool that reuses `b2_reconcile` payload builders, runs only when the reconcile report is `migration_ready` and its payload hash matches, writes only the 15 new `fights` columns by primary key with row-count assertions in one transaction, and is idempotent; pre/post checksums of every legacy column; consumers remain unchanged (H13 separate).
+
+
+---
+
+## 10. R1 — migration safety corrections (FTR-01B2-2-R1)
+
+Codex's independent verdict on `20d38b1` was BLOCKED on two P1 findings; the schema shape, SQL files and manifest SHA pins are **unchanged** (28 nullable columns, 2 indexes, same hashes). Both findings were reproduced first on disposable local databases (no Supabase).
+
+### 10.1 P1-A — effective target validation
+**Reproductions (all confirmed before the fix):** (1) `DATABASE_URL=…@127.0.0.1/…/sciphr_test_x` and `SCIPHR_TEST_DATABASE_URL=…@localhost/…/sciphr_test_x` are the same database; the guard compared raw host strings and allowed it. (2) `validate_admin_url("postgresql://postgres:@127.0.0.1:…/postgres?host=127.0.0.2")` was accepted, and the harness ran `CREATE DATABASE` before checking where the connection really went. Also, `apply_forward(engine)` / `apply_rollback(engine)` trusted a caller-supplied Engine.
+**Root causes:** the protection compared URL text, not identity; query parameters were ignored; and the guards lived in the CLI/harness front doors instead of in the mutation functions.
+**Corrected behaviour (three independent layers, all enforced inside the mutation entry points):**
+1. **URL hygiene.** *Any* query parameter (and any `?`) is refused (libpq `host`, `hostaddr`, `service`, `options`, `sslmode`, …), as is a multi-host authority, a non-loopback host, a non-PostgreSQL driver, a hosted-looking string, or a database name outside `sciphr_test_*`/`sciphr_rehearsal_*`. Protected URLs (`DATABASE_URL`, `SCIPHR_PROTECTED_DATABASE_URL`) are compared by **normalised identity** — every spelling of the local machine (`localhost`, any `127.x.x.x`, `[::1]`, case-insensitive) is one host class — plus effective port (default 5432) and database. An unparseable protected URL fails closed.
+2. **Effective identity, before any mutation.** The first statement of every transaction asks the server `current_database()` and `inet_server_addr()`; the database must be disposable-named and the accepting address `127.0.0.1`/`::1`. The harness runs the same check on the maintenance connection **before** `CREATE`/`DROP DATABASE`, on the engine actually passed in (also re-validating its URL and the target database name against the protected set).
+3. **Locality proof (tunnels and port-forwards).** A URL saying `127.0.0.1` is not evidence: an SSH tunnel to a production server also arrives from loopback, and even `inet_server_addr()` is then the *remote* host's loopback. So the runner writes a random nonce into a private local temp directory and has the server read it back with `pg_read_file()`. A server that does not share this machine's filesystem cannot, and is refused (`cannot prove the database server runs on this machine`); the nonce file is deleted afterwards.
+`apply_forward`, `apply_rollback`, `status`, `_run`, `create_disposable_db`, `drop_disposable_db` all enforce this themselves (new keyword `environ=` makes it testable); the CLI is only a thin wrapper.
+
+### 10.2 P1-B — rollback deleted objects it did not own
+**Reproduction (confirmed):** after `up`, an independent index, a CHECK constraint and a DEFAULT were added on `fighters.sex` (B2 data left NULL). `status` still said `APPLIED` and `down` succeeded; PostgreSQL silently dropped the index and constraint (`DROP COLUMN` removes dependent indexes and constraints even without `CASCADE`).
+**Root cause:** state inspection checked column types/nullability and the two manifest indexes only; it never looked at what else hangs off the B2 columns, and the NULL-data guard cannot see structure.
+**Corrected behaviour:**
+- `inspect_state` now reads the catalogs for every B2 column: **`pg_depend`** + `pg_describe_object` (indexes, constraints, views/rules, triggers, extended statistics, sequences, FKs, publication column lists, …) and **`pg_attribute`/`pg_attrdef`** (default expression, identity, generated, ACL, per-column options, inheritance). The only *owned* dependents are the manifest's two indexes, each on its one column. Anything else becomes `UNOWNED_DEPENDENCY:<table>.<col>:<object>` or `UNOWNED_COLUMN_ATTRIBUTE:<table>.<col>:<attr>` and the state is **`INCONSISTENT`**, so both `up` and `down` refuse with the exact reason.
+- This check runs under the existing `ACCESS EXCLUSIVE` lock, again immediately before the SQL executes. `--allow-data-loss` is evaluated *after* the state check and only concerns populated B2 values; it can never override ownership. No `CASCADE`, no cleanup.
+- **Defence in depth:** an object fingerprint (every non-B2 index, constraint, trigger, default and view around the two tables) is taken under the lock and must be identical after the SQL runs; otherwise the transaction is rolled back (`would create or delete an object outside the B2 manifest`).
+- Unrelated objects on *legacy* columns are not blocking and survive an up/down round-trip.
+
+### 10.3 Tests (all PostgreSQL tests run on real PostgreSQL 16.2, disposable local database)
+- **P1-A (PostgreSQL):** protected `127.0.0.1` vs requested `localhost` refused by CLI and by direct API; 6 spelling pairs (incl. `[::1]`, `127.0.0.2`, upper-case) refused; alternate protected variable and unparseable protected URL refused, a genuinely different database allowed; direct `apply_forward`/`apply_rollback(allow_data_loss=True)`/`status` on a protected target refused with the schema unchanged; 6 query-parameter overrides refused before any connection (incl. `host=127.0.0.2`); harness `CREATE` and `DROP` refused with a host-override engine, with a non-loopback effective server address, and with an unprovable locality — in each case the set of `sciphr_*` databases is unchanged; wrong-nonce server refused; nonce files cleaned up; the legitimate verified local disposable database is allowed.
+- **P1-A (static, no DB):** 7 query/multi-host URLs, 6 host spellings, port/database differences, hostile engines refused without connecting, structural check that every mutation entry point calls the guards.
+- **P1-B (PostgreSQL):** the required cases **A** extra index, **B** CHECK, **C** DEFAULT, **D** all three, **E** unexpected dependencies on other B2 columns (index, unique index, view, cross-column CHECK, multi-column index mixing legacy+B2, trigger `UPDATE OF`, extended statistics) — 11 cases × `--allow-data-loss` on/off = 22 runs: rollback is **refused** every time, all 28 B2 columns remain, independent objects and every row value are byte-identical afterwards, and the reason names the object. **F** clean rollback succeeds, snapshot and per-row checksums (incl. `xmin`/`ctid`) equal the baseline, reapplication succeeds. Also: exact reason strings, exactly two owned dependents on a clean schema, populated-data protection preserved, unrelated legacy objects unaffected, fingerprint guard rolls back an unexpected implicit change.
+- **Counts:** `test_b2_schema_postgres.py` **74 passed** (24 before; +50) — all on real PostgreSQL; `test_b2_schema_static.py` 48 (+16); B2 reconciliation 121; profile 446; prediction isolation 25. **Full backend suite: 966 passed** with `SCIPHR_TEST_DATABASE_URL` set (Codex baseline 900; +66); **892 passed + 74 skipped** without it. No failures. Warnings: the 2 pre-existing FastAPI `on_event` deprecation warnings.
+- **Rehearsal A–I re-run:** passed. Forward `LEGACY→APPLIED`; exactly the 2 manifest indexes as dependents; legacy row checksums and `xmin`/`ctid` identical after forward and after rollback; schema identical to baseline after rollback; reapply logically identical. No database left behind (`pg_database`: `postgres, template0, template1`).
+
+### 10.4 Residual limitations (stated, not hidden)
+- The locality proof needs a role that may call `pg_read_file` (superuser or `pg_read_server_files`). That is true of local sandboxes and false for hosted databases, which is intended. A sandbox in a **container with a separate filesystem** (e.g. Docker without a shared mount) is refused too; there is deliberately no override.
+- The proof shows the server shares this machine's filesystem; it does not prove the database is *disposable*. That rests on the `sciphr_test_*`/`sciphr_rehearsal_*` name, the protected-URL comparison, and the fact that only a local server can pass.
+- Only the two protected variables are compared; a protected target defined elsewhere (e.g. only in `backend/.env`, which the runner deliberately never reads) is covered by the locality proof but not by identity comparison.
+- Only PostgreSQL 16.2 exercised. The production apply gate, backup procedure, Supabase schema comparison and H12 sign-off remain open (§8–9).
+- **Supabase and production were never contacted.** All connections were to a throw-away PostgreSQL on 127.0.0.1 with a scratchpad data directory; `DATABASE_URL`/`backend/.env` were not read; the production hash pins, `models.py`, predictor, calculator, `backend/intelligence/*`, B1 endpoints and `requirements-prod.txt` are untouched.

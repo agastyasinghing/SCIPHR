@@ -187,3 +187,50 @@ def test_models_and_prediction_code_do_not_know_about_b2_columns():
 def test_migration_sql_never_mentions_protected_columns():
     for col in ("latest_features", "method", "weight_class", "weight_lbs", "height_cm", "reach_cm"):
         assert not re.search(rf"\b{col}\b(?!_src)", UP + DOWN), col
+
+
+# ------------------------------ R1 guards (no database) ---------------------- #
+
+@pytest.mark.parametrize("url", [
+    LOCAL_OK + "?host=127.0.0.2", LOCAL_OK + "?hostaddr=10.1.2.3", LOCAL_OK + "?service=prod",
+    LOCAL_OK + "?options=-csearch_path%3Dx", LOCAL_OK + "?sslmode=disable", LOCAL_OK + "?",
+    "postgresql://postgres:@127.0.0.1,db.prod.example:5432/sciphr_test_abc",           # multi-host
+])
+def test_any_query_parameter_or_multihost_is_refused(url):
+    with pytest.raises(b2s.TargetRefused):
+        b2s.validate_target_url(url, environ={})
+    with pytest.raises(b2s.TargetRefused):
+        b2s.validate_admin_url(url.replace("sciphr_test_abc", "postgres"), environ={})
+
+
+@pytest.mark.parametrize("host", ["localhost", "LOCALHOST", "127.0.0.1", "[::1]", "127.0.0.2", "127.1.2.3"])
+def test_host_spellings_collapse_to_one_identity(host):
+    prot = f"postgresql://u:p@{host}:5432/sciphr_test_abc"
+    with pytest.raises(b2s.TargetRefused, match="same database"):
+        b2s.validate_target_url(LOCAL_OK, environ={"DATABASE_URL": prot})
+
+
+def test_different_port_or_database_is_not_the_protected_target():
+    assert b2s.validate_target_url(LOCAL_OK, {"DATABASE_URL": "postgresql://u:p@localhost:5433/sciphr_test_abc"})
+    assert b2s.validate_target_url(LOCAL_OK, {"DATABASE_URL": "postgresql://u:p@localhost:5432/other"})
+
+
+def test_mutation_entry_points_apply_the_guards_themselves():
+    import inspect
+    assert "guard_engine(engine, environ)" in inspect.getsource(b2s._run)
+    assert "verify_effective_server(conn)" in inspect.getsource(b2s._run)
+    assert "guard_engine" in inspect.getsource(b2s.status)
+    from scripts import b2_schema_rehearsal as rh
+    for fn in (rh.create_disposable_db, rh.drop_disposable_db):
+        assert "_verify_admin(" in inspect.getsource(fn)
+    assert "verify_effective_server" in inspect.getsource(rh._verify_admin)
+
+
+def test_apply_forward_with_hostile_engine_is_refused_without_connecting():
+    from sqlalchemy import create_engine
+    for url in (LOCAL_OK + "?host=127.0.0.2", "postgresql://u:p@db.x.supabase.co:5432/sciphr_test_a",
+                "postgresql://u:p@localhost/postgres"):
+        with pytest.raises(b2s.TargetRefused):
+            b2s.apply_forward(create_engine(url), environ={})
+        with pytest.raises(b2s.TargetRefused):
+            b2s.apply_rollback(create_engine(url), allow_data_loss=True, environ={})

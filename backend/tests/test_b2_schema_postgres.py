@@ -275,14 +275,15 @@ def test_rollback_refuses_to_destroy_b2_data_without_flag(pg):
 def test_wrong_target_environment_refused_at_the_server(pg):
     admin, admin_url = rh.admin_engine()                    # connects to the maintenance DB 'postgres'
     try:
-        with pytest.raises(b2s.TargetRefused, match="not a disposable test database"):
+        with pytest.raises(b2s.TargetRefused):              # URL gate: not a disposable database name
             b2s.apply_forward(admin)
         with pytest.raises(b2s.TargetRefused):
             b2s.status(admin)
+        with admin.connect() as c:                          # server-side gate on the ACTUAL connection
+            with pytest.raises(b2s.TargetRefused, match="not a disposable test database"):
+                b2s.verify_connected_target(c)
     finally:
         admin.dispose()
-    with pytest.raises(b2s.TargetRefused):
-        b2s.validate_target_url(str(admin_url.render_as_string(hide_password=False)), {})
 
 
 def test_cli_status_up_down_via_environment(pg, capsys):
@@ -340,3 +341,287 @@ def test_existing_backend_reads_identically_before_after_and_post_rollback(pg):
         assert c.execute(text("SELECT COUNT(*) FROM predictions_log")).scalar() == 1
         assert c.execute(text("SELECT COUNT(*) FROM fights WHERE method IS NOT NULL")).scalar() == 0
         c.rollback()
+
+
+# =========================================================================== #
+# R1 — P1-A: effective target validation inside every mutation entry point     #
+# =========================================================================== #
+import re  # noqa: E402
+
+
+def url_of(engine, **changes):
+    u = engine.url
+    return u.set(**changes) if changes else u
+
+
+def render(u):
+    return u.render_as_string(hide_password=False)
+
+
+def test_same_db_through_localhost_spelling_is_refused_by_cli_and_api(pg, capsys):
+    prod = render(url_of(pg, host="127.0.0.1"))                       # protected: spelled 127.0.0.1
+    req = render(url_of(pg, host="localhost"))                        # requested: spelled localhost
+    env = {"DATABASE_URL": prod, b2s.ENV_VAR: req}
+    with pytest.raises(b2s.TargetRefused, match="same database as DATABASE_URL"):
+        b2s.target_from_env(env)
+    before = snap(pg)
+    assert b2s.main(["up"], environ=env) == 1
+    assert "REFUSED" in capsys.readouterr().err
+    assert snap(pg) == before and state(pg)["status"] == "LEGACY"     # unchanged
+
+
+@pytest.mark.parametrize("protected_host,requested_host", [
+    ("127.0.0.1", "localhost"), ("localhost", "127.0.0.1"), ("LOCALHOST", "127.0.0.1"),
+    ("[::1]", "localhost"), ("127.0.0.2", "localhost"), ("127.0.0.1", "127.0.0.1")])
+def test_same_protected_db_any_spelling_is_refused(pg, protected_host, requested_host):
+    prot = render(url_of(pg)).replace("@127.0.0.1", f"@{protected_host}")
+    req = render(url_of(pg)).replace("@127.0.0.1", f"@{requested_host}")
+    with pytest.raises(b2s.TargetRefused):
+        b2s.validate_target_url(req, {"DATABASE_URL": prot})
+
+
+def test_protected_alternate_variable_and_unparseable_protected_url_are_refused(pg):
+    req = render(url_of(pg))
+    with pytest.raises(b2s.TargetRefused):
+        b2s.validate_target_url(req, {"SCIPHR_PROTECTED_DATABASE_URL": req})
+    with pytest.raises(b2s.TargetRefused, match="unparseable"):
+        b2s.validate_target_url(req, {"DATABASE_URL": "::::"})          # cannot prove it differs -> refuse
+    other = render(url_of(pg, database="sciphr_test_elsewhere"))
+    assert b2s.validate_target_url(req, {"DATABASE_URL": other})         # genuinely different DB: allowed
+
+
+def test_direct_apply_forward_cannot_bypass_the_protected_target_check(pg):
+    prot_env = {"DATABASE_URL": render(url_of(pg, host="localhost"))}   # same DB, different spelling
+    before = snap(pg)
+    with pytest.raises(b2s.TargetRefused, match="same database"):
+        b2s.apply_forward(pg, environ=prot_env)                        # Engine supplied directly, no CLI
+    with pytest.raises(b2s.TargetRefused):
+        b2s.status(pg, environ=prot_env)
+    assert snap(pg) == before and state(pg)["status"] == "LEGACY"
+
+
+def test_direct_apply_rollback_cannot_bypass_the_protected_target_check(pg):
+    b2s.apply_forward(pg)
+    applied = snap(pg)
+    prot_env = {"DATABASE_URL": render(url_of(pg, host="localhost"))}
+    with pytest.raises(b2s.TargetRefused, match="same database"):
+        b2s.apply_rollback(pg, environ=prot_env)
+    with pytest.raises(b2s.TargetRefused):
+        b2s.apply_rollback(pg, allow_data_loss=True, environ=prot_env)
+    assert snap(pg) == applied and state(pg)["status"] == "APPLIED"
+
+
+@pytest.mark.parametrize("query", ["host=127.0.0.2", "hostaddr=127.0.0.2", "service=prod",
+                                    "options=-csearch_path%3Dx", "sslmode=disable", "target_session_attrs=any"])
+def test_query_parameters_refused_before_any_connection(pg, query):
+    bad_engine = create_engine(render(url_of(pg)) + "?" + query)
+    before = snap(pg)
+    with pytest.raises(b2s.TargetRefused, match="query parameters"):
+        b2s.apply_forward(bad_engine)
+    with pytest.raises(b2s.TargetRefused, match="query parameters"):
+        b2s.apply_rollback(bad_engine)
+    with pytest.raises(b2s.TargetRefused, match="query parameters"):
+        b2s.validate_admin_url(render(url_of(pg, database="postgres")) + "?" + query, {})
+    assert snap(pg) == before
+
+
+def sciphr_dbs(admin):
+    with admin.connect() as c:
+        return sorted(r[0] for r in c.execute(text("SELECT datname FROM pg_database WHERE datname LIKE 'sciphr_%'")))
+
+
+def test_rehearsal_create_and_drop_refused_before_mutation_when_url_has_host_override(pg):
+    admin, admin_url = rh.admin_engine()
+    try:
+        redirected = create_engine(render(admin_url) + "?host=127.0.0.2", isolation_level="AUTOCOMMIT")
+        before = sciphr_dbs(admin)
+        with pytest.raises(b2s.TargetRefused, match="query parameters"):
+            rh.create_disposable_db(redirected, admin_url)             # engine really passed in is what is checked
+        victim = pg.url.database                                       # a live disposable DB
+        with pytest.raises(b2s.TargetRefused, match="query parameters"):
+            rh.drop_disposable_db(redirected, victim)
+        assert sciphr_dbs(admin) == before and victim in before        # nothing created, nothing dropped
+    finally:
+        admin.dispose()
+
+
+def test_rehearsal_create_and_drop_refused_when_effective_server_address_is_not_loopback(pg, monkeypatch):
+    admin, admin_url = rh.admin_engine()
+    try:
+        before = sciphr_dbs(admin)
+        real = b2s.server_identity
+        monkeypatch.setattr(b2s, "server_identity", lambda c: dict(real(c), server_addr="127.0.0.2/32"))
+        with pytest.raises(b2s.TargetRefused, match="not loopback"):
+            rh.create_disposable_db(admin, admin_url)
+        with pytest.raises(b2s.TargetRefused, match="not loopback"):
+            rh.drop_disposable_db(admin, pg.url.database)
+        with pytest.raises(b2s.TargetRefused, match="not loopback"):
+            b2s.apply_forward(pg)
+        assert sciphr_dbs(admin) == before and state(pg)["status"] == "LEGACY"
+    finally:
+        admin.dispose()
+
+
+def test_locality_cannot_be_proven_for_a_tunnelled_server(pg, monkeypatch):
+    """A URL that says 127.0.0.1 is not evidence: simulate a server that cannot read OUR temp file."""
+    admin, admin_url = rh.admin_engine()
+    try:
+        before_dbs, before = sciphr_dbs(admin), snap(pg)
+        monkeypatch.setattr(b2s, "_server_path_for_proof", lambda p: p + ".not_on_the_server")
+        with pytest.raises(b2s.TargetRefused, match="cannot prove"):
+            rh.create_disposable_db(admin, admin_url)
+        with pytest.raises(b2s.TargetRefused, match="cannot prove"):
+            rh.drop_disposable_db(admin, pg.url.database)
+        with pytest.raises(b2s.TargetRefused, match="cannot prove"):
+            b2s.apply_forward(pg)
+        with pytest.raises(b2s.TargetRefused, match="cannot prove"):
+            b2s.status(pg)
+        assert sciphr_dbs(admin) == before_dbs and snap(pg) == before
+    finally:
+        admin.dispose()
+
+
+def test_server_returning_wrong_nonce_is_refused(pg, monkeypatch):
+    other = os.path.join(os.path.dirname(__file__), "..", "db", "b2_migration", "manifest.json")
+    monkeypatch.setattr(b2s, "_server_path_for_proof", lambda p: os.path.abspath(other))   # exists, wrong content
+    with pytest.raises(b2s.TargetRefused, match="different content"):
+        b2s.apply_forward(pg)
+    assert state(pg)["status"] == "LEGACY"
+
+
+def test_nonce_files_are_cleaned_up(pg):
+    import glob, tempfile
+    before = set(glob.glob(os.path.join(tempfile.gettempdir(), "sciphr_b2_nonce_*")))
+    b2s.status(pg)
+    assert set(glob.glob(os.path.join(tempfile.gettempdir(), "sciphr_b2_nonce_*"))) == before
+
+
+def test_legitimate_verified_local_disposable_database_is_allowed(pg):
+    with pg.connect() as c:
+        ident = b2s.verify_effective_server(c)
+        c.rollback()
+    assert ident["server_addr"].startswith("127.0.0.1") and ident["database"].startswith("sciphr_test_")
+    assert b2s.apply_forward(pg, environ={"DATABASE_URL": "postgresql://u:p@prod.example.org:5432/app"})["after"] == "APPLIED"
+
+
+# =========================================================================== #
+# R1 — P1-B: rollback must never delete objects it does not own                #
+# =========================================================================== #
+
+EXTRA = {
+    "A_extra_index": ["CREATE INDEX ix_extra_sex ON fighters (sex)"],
+    "B_check_constraint": ["ALTER TABLE fighters ADD CONSTRAINT chk_extra_sex CHECK (sex IN ('M', 'F'))"],
+    "C_default": ["ALTER TABLE fighters ALTER COLUMN sex SET DEFAULT 'M'"],
+    "D_all_three": ["CREATE INDEX ix_extra_sex ON fighters (sex)",
+                    "ALTER TABLE fighters ADD CONSTRAINT chk_extra_sex CHECK (sex IN ('M', 'F'))",
+                    "ALTER TABLE fighters ALTER COLUMN sex SET DEFAULT 'M'"],
+    "E1_index_on_other_b2_column": ["CREATE INDEX ix_extra_div ON fights (division_std)"],
+    "E2_unique_on_other_b2_column": ["CREATE UNIQUE INDEX ux_extra_flag ON fighters (identity_flag)"],
+    "E3_view_on_b2_column": ["CREATE VIEW v_extra AS SELECT id, identity_flag FROM fighters"],
+    "E4_fk_style_constraint_across_b2_columns": [
+        "ALTER TABLE fights ADD CONSTRAINT chk_extra_cols CHECK (finish_round IS NULL OR finish_round >= 0)"],
+    "E5_multicolumn_index_mixing_legacy_and_b2": ["CREATE INDEX ix_extra_mix ON fighters (name, primary_division)"],
+    "E6_trigger_on_b2_column": [
+        "CREATE FUNCTION trg_noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+        "CREATE TRIGGER trg_extra BEFORE UPDATE OF career_block_basis ON fighters FOR EACH ROW EXECUTE FUNCTION trg_noop()"],
+    "E7_extended_statistics": ["CREATE STATISTICS st_extra ON sex, sex_basis FROM fighters"],
+}
+
+
+def extra_fingerprint(engine):
+    """Definitions of independently created objects + every row value, for exact comparison."""
+    with engine.connect() as c:
+        out = {
+            "indexes": c.execute(text("SELECT indexname, indexdef FROM pg_indexes WHERE schemaname='public' ORDER BY 1")).all(),
+            "constraints": c.execute(text("SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE connamespace='public'::regnamespace ORDER BY 1")).all(),
+            "defaults": c.execute(text("SELECT adrelid::regclass::text, adnum, pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid IN ('public.fighters'::regclass,'public.fights'::regclass) ORDER BY 1,2")).all(),
+            "views": c.execute(text("SELECT viewname, definition FROM pg_views WHERE schemaname='public' ORDER BY 1")).all(),
+            "triggers": c.execute(text("SELECT tgname FROM pg_trigger WHERE NOT tgisinternal ORDER BY 1")).all(),
+            "stats": c.execute(text("SELECT stxname FROM pg_statistic_ext ORDER BY 1")).all(),
+            "fighters": c.execute(text("SELECT md5(f::text) FROM fighters f ORDER BY id")).all(),
+            "fights": c.execute(text("SELECT md5(f::text) FROM fights f ORDER BY id")).all(),
+        }
+        c.rollback()
+    return out
+
+
+@pytest.mark.parametrize("case", sorted(EXTRA))
+@pytest.mark.parametrize("allow", [False, True])
+def test_rollback_refused_when_unowned_objects_depend_on_b2_columns(pg, case, allow):
+    b2s.apply_forward(pg)
+    run(pg, "; ".join(EXTRA[case]) if "$$" not in " ".join(EXTRA[case]) else EXTRA[case][0])
+    if "$$" in " ".join(EXTRA[case]):
+        run(pg, EXTRA[case][1])
+    before_schema, before_extra = snap(pg), extra_fingerprint(pg)
+    st = state(pg)
+    assert st["status"] == "INCONSISTENT"
+    assert any(i.startswith(("UNOWNED_DEPENDENCY", "UNOWNED_COLUMN_ATTRIBUTE")) for i in st["issues"]), st["issues"]
+    with pytest.raises(b2s.MigrationError, match="UNOWNED_(DEPENDENCY|COLUMN_ATTRIBUTE)"):
+        b2s.apply_rollback(pg, allow_data_loss=allow)             # --allow-data-loss must NOT override
+    assert snap(pg) == before_schema                               # every B2 column still present
+    assert extra_fingerprint(pg) == before_extra                   # independent objects + row values untouched
+    assert state(pg)["new_columns_present"] == 28
+
+
+def test_unowned_dependency_reason_is_specific(pg):
+    b2s.apply_forward(pg)
+    run(pg, "CREATE INDEX ix_extra_sex ON fighters (sex)")
+    run(pg, "ALTER TABLE fighters ADD CONSTRAINT chk_extra_sex CHECK (sex IN ('M','F'))")
+    run(pg, "ALTER TABLE fighters ALTER COLUMN sex SET DEFAULT 'M'")
+    issues = state(pg)["issues"]
+    assert "UNOWNED_COLUMN_ATTRIBUTE:fighters.sex:default" in issues
+    assert any(re.match(r"UNOWNED_DEPENDENCY:fighters\.sex:index ix_extra_sex:", i) for i in issues)
+    assert any(re.match(r"UNOWNED_DEPENDENCY:fighters\.sex:constraint chk_extra_sex", i) for i in issues)
+
+
+def test_clean_b2_schema_has_exactly_the_two_owned_dependents(pg):
+    b2s.apply_forward(pg)
+    st = state(pg)
+    assert st["status"] == "APPLIED" and st["issues"] == []
+    assert st["owned_dependents"] == ["fighters.source_fighter_url->index ix_fighters_source_fighter_url",
+                                      "fights.source_fight_url->index uq_fights_source_fight_url"]
+
+
+def test_F_clean_rollback_restores_baseline_and_reapplies(pg):
+    before = snap(pg)
+    with pg.connect() as c:
+        sums0 = rh.full_checksums(c, before, {})
+        c.rollback()
+    b2s.apply_forward(pg)
+    out = b2s.apply_rollback(pg)                                   # no allow flag, clean schema
+    assert out["after"] == "LEGACY" and snap(pg) == before
+    with pg.connect() as c:
+        sums2 = rh.full_checksums(c, snap(pg), {})
+        c.rollback()
+    assert all(sums0[t]["per_row"] == sums2[t]["per_row"] and sums0[t]["physical"] == sums2[t]["physical"] for t in sums0)
+    assert b2s.apply_forward(pg)["after"] == "APPLIED"
+
+
+def test_rollback_still_refuses_populated_b2_data_even_when_schema_is_clean(pg):
+    b2s.apply_forward(pg)
+    run(pg, "UPDATE fighters SET sex = 'M' WHERE id = (SELECT min(id) FROM fighters)")
+    with pytest.raises(b2s.MigrationError, match="would delete B2 data"):
+        b2s.apply_rollback(pg)
+    assert b2s.apply_rollback(pg, allow_data_loss=True)["after"] == "LEGACY"
+
+
+def test_unrelated_extra_object_on_legacy_columns_does_not_block_and_survives_roundtrip(pg):
+    run(pg, "CREATE INDEX ix_unrelated_name ON fighters (wins)")
+    run(pg, "ALTER TABLE fighters ADD CONSTRAINT chk_unrelated CHECK (wins >= 0)")
+    b2s.apply_forward(pg)
+    b2s.apply_rollback(pg)
+    with pg.connect() as c:
+        assert c.execute(text("SELECT count(*) FROM pg_indexes WHERE indexname='ix_unrelated_name'")).scalar() == 1
+        assert c.execute(text("SELECT count(*) FROM pg_constraint WHERE conname='chk_unrelated'")).scalar() == 1
+        c.rollback()
+
+
+def test_object_fingerprint_guard_rolls_back_an_unexpected_implicit_change(pg, monkeypatch):
+    """Defence in depth: if the SQL itself touched a non-B2 object, the transaction is rolled back."""
+    run(pg, "CREATE INDEX ix_unrelated_name ON fighters (wins)")
+    real = b2s.load_sql
+    monkeypatch.setattr(b2s, "load_sql", lambda d, m=None: real(d, m) + "\nDROP INDEX public.ix_unrelated_name;\n")
+    before = snap(pg)
+    with pytest.raises(b2s.MigrationError, match="outside the B2 manifest"):
+        b2s.apply_forward(pg)
+    assert snap(pg) == before
