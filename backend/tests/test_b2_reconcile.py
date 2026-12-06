@@ -1,0 +1,448 @@
+"""
+Tests for scripts/b2_reconcile.py (FTR-01B2-1, read-only reconciliation).
+
+All fixtures are synthetic and disposable; no real source file or production
+database is touched.  SQLite is used for the DB path with `PRAGMA query_only`.
+"""
+import os
+import re
+import sys
+from datetime import date
+
+import pandas as pd
+import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.pool import StaticPool
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from db.models import Base  # noqa: E402
+from scripts import b2_reconcile as b2  # noqa: E402
+
+NAN = float("nan")
+
+
+# --------------------------------------------------------------------------- #
+# Synthetic source builder                                                    #
+# --------------------------------------------------------------------------- #
+
+def bout(d, r, b, *, winner=None, wc="Lightweight", gender="M", result="KO/TKO",
+         details="Punches", fr=1, ft="2:00", rounds=3, title=False,
+         r_url=None, b_url=None, fight_url=None, dur=None, r_phys=None, b_phys=None):
+    r_phys, b_phys = r_phys or {}, b_phys or {}
+    row = {
+        "event_date": d, "f_1_name": r, "f_2_name": b,
+        "f_1_url": r_url or f"http://x/{r}", "f_2_url": b_url or f"http://x/{b}",
+        "winner": winner if winner is not None else r, "weight_class": wc,
+        "gender": gender, "result": result, "result_details": details,
+        "finish_round": fr, "finish_time": ft, "num_rounds": rounds,
+        "title_fight": title, "fight_url": fight_url or f"http://x/f/{d}/{r}/{b}",
+        "fight_duration_minutes": dur if dur is not None else ((fr - 1) * 300 + b2.parse_clock(ft)) / 60,
+    }
+    for n, ph in ((1, r_phys), (2, b_phys)):
+        row.update({
+            f"f_{n}_fighter_height_cm": ph.get("h", 180.0),
+            f"f_{n}_fighter_weight_lbs": ph.get("w", 155.0),
+            f"f_{n}_fighter_reach_cm": ph.get("reach", 185.0),
+            f"f_{n}_fighter_dob": ph.get("dob", "1990-01-01"),
+            f"f_{n}_age": ph.get("age", 30.0),
+        })
+        for c in b2.CAREER_COLS:
+            row[f"f_{n}_fighter_{c}"] = ph.get(c, 1.5)
+    return row
+
+
+def src_df(rows):
+    df = pd.DataFrame(rows)
+    df["_row"] = range(len(df))
+    return b2.prepare_source(df)
+
+
+def db_fights(src, override=None):
+    out = []
+    for i, r in src.iterrows():
+        out.append({"id": i + 1, "r_name": r["f_1_name"], "b_name": r["f_2_name"],
+                    "date": r["date"],
+                    "winner": r["winner"] if not b2.isnull(r["winner"]) else "0",
+                    "weight_class": r["weight_class"] if not b2.isnull(r["weight_class"]) else "0",
+                    "method": None})
+    for k, v in (override or {}).items():
+        out[k[0]][k[1]] = v
+    return out
+
+
+def clean_rows():
+    return [
+        bout("2020-01-01", "A", "B", result="KO/TKO"),
+        bout("2020-02-01", "C", "D", result="Decision", details="Unanimous", ft="5:00", fr=3),
+        bout("2020-03-01", "E", "F", result="Submission", details="Armbar"),
+    ]
+
+
+# --------------------------------------------------------------------------- #
+# Bout reconciliation                                                         #
+# --------------------------------------------------------------------------- #
+
+def test_clean_one_to_one():
+    s = src_df(clean_rows())
+    rep = b2.reconcile_bouts(s, db_fights(s))
+    assert rep["exact_one_to_one"] and rep["matched"] == 3
+    assert rep["unmatched_source"] == rep["unmatched_db"] == rep["ambiguous"] == 0
+
+
+def test_duplicate_source_bout_is_not_one_to_one():
+    rows = clean_rows() + [clean_rows()[0]]
+    s = src_df(rows)
+    rep = b2.reconcile_bouts(s, db_fights(s.iloc[:3]))
+    assert not rep["exact_one_to_one"]
+    assert rep["duplicate_source_keys"] == 1 and rep["db_rows_claimed_twice"] == 1
+
+
+def test_duplicate_db_bout_is_ambiguous():
+    s = src_df(clean_rows())
+    f = db_fights(s)
+    f.append(dict(f[0], id=99))
+    rep = b2.reconcile_bouts(s, f)
+    assert rep["ambiguous"] == 1 and rep["duplicate_db_keys"] == 1
+    assert not rep["exact_one_to_one"]
+
+
+def test_unmatched_on_both_sides():
+    s = src_df(clean_rows())
+    f = db_fights(s)
+    f[0]["r_name"] = "Z"                      # source bout now has no DB row
+    rep = b2.reconcile_bouts(s, f)
+    assert rep["unmatched_source"] == 1 and rep["unmatched_db"] == 1
+    assert rep["samples"]["unmatched_source"][0]["r"] == "A"
+
+
+def test_reversed_corner_detected_not_matched():
+    s = src_df(clean_rows())
+    f = db_fights(s)
+    f[0]["r_name"], f[0]["b_name"] = f[0]["b_name"], f[0]["r_name"]
+    rep = b2.reconcile_bouts(s, f)
+    assert rep["reversed_corner"] == 1 and rep["matched"] == 2
+    assert not rep["exact_one_to_one"]
+
+
+def test_winner_and_weight_class_guards():
+    s = src_df(clean_rows())
+    f = db_fights(s, {(0, "winner"): "Someone Else", (1, "weight_class"): "Heavyweight"})
+    rep = b2.reconcile_bouts(s, f)
+    assert rep["winner_guard_failures"] == 1 and rep["weight_class_guard_failures"] == 1
+
+
+def test_missing_weight_class_matches_db_zero_string():
+    rows = clean_rows()
+    rows[0]["weight_class"] = NAN
+    s = src_df(rows)
+    rep = b2.reconcile_bouts(s, db_fights(s))          # DB holds '0' (fillna(0) artefact)
+    assert rep["weight_class_guard_failures"] == 0
+    rows[0]["weight_class"] = "NULL"                   # literal 'NULL' is NaN in default parsing
+    assert b2.classify_division(float("nan")) == (None, "source_missing")
+
+
+# --------------------------------------------------------------------------- #
+# Result / decision / division rules                                          #
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("result,winner,cat", [
+    ("KO/TKO", "A", "KO_TKO"),
+    ("TKO - Doctor's Stoppage", "A", "TKO_DOCTOR"),
+    ("Submission", "A", "SUBMISSION"),
+    ("DQ", "A", "DQ"),
+    ("Decision", "A", "DECISION"),
+    ("Decision - Unanimous", "A", "DECISION"),
+    ("Decision - Split", "A", "DECISION"),
+    ("Could Not Continue", "No Contest", "NO_CONTEST"),
+    ("Could Not Continue", "A", "UNKNOWN"),          # never silently guessed
+    ("Overturned", "A", "UNKNOWN"),
+    (NAN, "A", "UNKNOWN"),
+])
+def test_result_category(result, winner, cat):
+    assert b2.classify_result(result, winner) == cat
+
+
+def test_majority_decision_preserved():
+    assert b2.decision_type("Decision", "Majority") == "MAJORITY"
+    assert b2.decision_type("Decision", "Unanimous") == "UNANIMOUS"
+    assert b2.decision_type("Decision", "Split") == "SPLIT"
+    assert b2.decision_type("Decision - Unanimous", "48 - 47") == "UNANIMOUS"
+    assert b2.decision_type("Decision - Split", "29 - 28") == "SPLIT"
+    assert b2.decision_type("Decision", "weird") is None      # reported, not guessed
+    assert b2.decision_type("KO/TKO", "Punches") is None
+
+
+def test_payload_covers_nc_doctor_dq_majority():
+    rows = [
+        bout("2021-01-01", "A", "B", result="TKO - Doctor's Stoppage", details="Doctor's Stoppage"),
+        bout("2021-02-01", "C", "D", result="DQ", details=NAN),
+        bout("2021-03-01", "E", "F", result="Decision", details="Majority", ft="5:00", fr=3),
+        bout("2021-04-01", "G", "H", result="Could Not Continue", winner="No Contest"),
+    ]
+    s = src_df(rows)
+    payload, summ = b2.build_fight_payload(s, {i: i + 1 for i in range(4)}, "prov")
+    assert [payload[i]["result_category"] for i in (1, 2, 3, 4)] == [
+        "TKO_DOCTOR", "DQ", "DECISION", "NO_CONTEST"]
+    assert payload[3]["decision_type"] == "MAJORITY"
+    assert payload[4]["finish_round"] == 1 and payload[4]["finish_time_seconds"] == 120
+    assert summ["result_category"].get("UNKNOWN", 0) == 0
+    assert "method" not in payload[1]                         # fights.method never proposed
+
+
+def test_division_classification_and_missing():
+    assert b2.classify_division("Lightweight") == ("Lightweight", "standard_label")
+    assert b2.classify_division("Women's Strawweight") == ("Women's Strawweight", "standard_label")
+    assert b2.classify_division("UFC Bantamweight Title") == ("Bantamweight", "label_embedded_division")
+    assert b2.classify_division("Catch Weight") == (None, "open_or_catch_weight")
+    assert b2.classify_division("UFC 2 Tournament Title") == (None, "tournament_or_unrecognised_label")
+    assert b2.classify_division("Nieznana") == (None, "tournament_or_unrecognised_label")
+    assert b2.classify_division(NAN) == (None, "source_missing")
+    assert b2.classify_division("Strange") == (None, "unrecognised_label")
+
+
+def test_finish_time_over_300s_and_clock_parse():
+    assert b2.parse_clock("8:00") == 480 and b2.parse_clock("bad") is None
+    s = src_df([bout("1994-03-11", "A", "B", result="Decision", details="Unanimous",
+                     ft="8:00", fr=1, rounds=1)])
+    _, summ = b2.build_fight_payload(s, {0: 1}, "p")
+    assert summ["finish_time_over_300s"] == 1 and summ["scheduled_rounds_unreliable"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# Fighter-level: sex, divisions, identity, missingness                        #
+# --------------------------------------------------------------------------- #
+
+def fighters_of(rows):
+    s = src_df(rows)
+    cf = b2.corner_frame(s)
+    return s, cf, b2.derive_fighters(cf), b2.identity_inventory(cf)
+
+
+def test_womens_catch_weight_does_not_flip_sex_or_division():
+    rows = [
+        bout("2022-01-01", "Wendy", "Vera", wc="Women's Flyweight", gender="F",
+             r_url="u/wendy", b_url="u/vera"),
+        bout("2022-06-01", "Wendy", "Vera", wc="Catch Weight", gender="M",   # tagged M in source
+             r_url="u/wendy", b_url="u/vera", fight_url="f2"),
+    ]
+    s, cf, fighters, _ = fighters_of(rows)
+    w = fighters["u/wendy"]
+    assert w["sex"] == "F" and w["sex_basis"] == "F_women_division"
+    assert w["primary_division"] == "Women's Flyweight"          # catch bout is later but not standard
+    assert w["divisions_fought"] == ["Women's Flyweight"]
+    payload, _ = b2.build_fight_payload(s, {0: 1, 1: 2}, "p")
+    assert payload[2]["division_std"] is None and payload[2]["bout_sex_tag"] == "M"   # raw tag preserved
+    assert b2.cross_sex_check(s, fighters)["cross_sex_bouts"] == 0
+
+
+def test_weak_sex_evidence_is_labelled():
+    rows = [bout("2000-01-01", "Big", "Bigger", wc="Open Weight", r_url="u/big", b_url="u/bigger")]
+    _, _, fighters, _ = fighters_of(rows)
+    assert fighters["u/big"]["sex"] == "M" and fighters["u/big"]["sex_basis"] == "M_nonstandard_only"
+    assert fighters["u/big"]["primary_division"] is None
+    assert fighters["u/big"]["primary_division_basis"] == "no_standard_division_bout"
+
+
+def test_primary_division_is_most_recent_standard_bout():
+    rows = [
+        bout("2019-01-01", "Mover", "X", wc="Welterweight", r_url="u/m", b_url="u/x"),
+        bout("2020-01-01", "Mover", "Y", wc="Middleweight", r_url="u/m", b_url="u/y"),
+        bout("2021-01-01", "Mover", "Z", wc="Catch Weight", r_url="u/m", b_url="u/z"),
+    ]
+    _, _, fighters, _ = fighters_of(rows)
+    assert fighters["u/m"]["primary_division"] == "Middleweight"
+    assert fighters["u/m"]["divisions_fought"] == ["Welterweight", "Middleweight"]
+
+
+def test_missing_division_bout_has_null_division_and_basis():
+    s = src_df([bout("1995-01-01", "A", "B", wc=NAN)])
+    payload, summ = b2.build_fight_payload(s, {0: 1}, "p")
+    assert payload[1]["division_std"] is None and payload[1]["division_basis"] == "source_missing"
+    assert summ["division_std_null"] == 1
+
+
+def test_missing_physicals_stay_null_not_zero():
+    rows = [bout("2020-01-01", "A", "B", r_url="u/a", b_url="u/b",
+                 r_phys={"h": NAN, "reach": NAN, "age": NAN, "w": NAN, "dob": NAN})]
+    _, _, fighters, _ = fighters_of(rows)
+    a = fighters["u/a"]
+    assert a["height_cm_src"] is None and a["reach_cm_src"] is None
+    assert a["age_src"] is None and a["weight_lbs_src"] is None      # never 0 / 185
+    assert fighters["u/b"]["height_cm_src"] == 180.0
+
+
+def test_placeholder_career_block_is_labelled_not_invented():
+    zeros = {c: 0.0 for c in b2.CAREER_COLS}
+    _, _, fighters, _ = fighters_of([bout("2020-01-01", "A", "B", r_url="u/a", b_url="u/b", r_phys=zeros)])
+    assert fighters["u/a"]["career_block_basis"] == "source_placeholder_zero"
+    assert fighters["u/b"]["career_block_basis"] == "source_values"
+
+
+def identity_rows():
+    return [
+        # Bruno Silva: one name, two different source URLs (two people)
+        bout("2020-01-01", "Bruno Silva", "Opp1", r_url="u/bruno-fly", b_url="u/o1", wc="Flyweight"),
+        bout("2021-01-01", "Bruno Silva", "Opp2", r_url="u/bruno-mw", b_url="u/o2", wc="Middleweight"),
+        # Rendon: one URL, two spellings
+        bout("2023-01-01", "Montserrat Rendon", "Opp3", r_url="u/rendon", b_url="u/o3",
+             wc="Women's Bantamweight", gender="F"),
+        bout("2025-01-01", "Montse Rendon", "Opp4", r_url="u/rendon", b_url="u/o4",
+             wc="Women's Bantamweight", gender="F"),
+    ]
+
+
+def db_fighter_rows(names):
+    return [{"id": 100 + i, "name": n, "weight_lbs": 155.0, "height_cm": 180.0, "reach_cm": 185.0,
+             "age": 30.0, "wins": 1, "losses": 0, "draws": 0, "slpm": 1.5, "str_acc": 1.5,
+             "str_def": 1.5, "td_avg": 1.5, "td_acc": 1.5, "td_def": 1.5, "sub_avg": 1.5}
+            for i, n in enumerate(names)]
+
+
+def test_bruno_silva_held_and_rendon_flagged():
+    s, cf, fighters, ident = fighters_of(identity_rows())
+    assert list(ident["names_with_multiple_urls"]) == ["Bruno Silva"]
+    assert list(ident["urls_with_multiple_names"]) == ["u/rendon"]
+    assert ident["name_url_pairs"] == ident["distinct_urls"] + 1
+    names = ["Bruno Silva", "Montserrat Rendon", "Montse Rendon", "Opp1", "Opp2", "Opp3", "Opp4"]
+    payload, summ = b2.build_fighter_payload(db_fighter_rows(names), fighters, ident, "p")
+    assert summ["held_rows"] == 1 and summ["held"][0]["name"] == "Bruno Silva"
+    assert 100 not in payload                                  # held: nothing proposed for the row
+    assert summ["shared_url_flagged_rows"] == 2                # both Rendon rows preserved
+    rend = [p for p in payload.values() if p["source_fighter_url"] == "u/rendon"]
+    assert len(rend) == 2 and all(p["identity_flag"] == "SOURCE_URL_UNDER_MULTIPLE_NAMES" for p in rend)
+    assert all(p["sex"] == "F" for p in rend)
+    # both Bruno URLs are preserved on the bouts, never merged
+    fp, _ = b2.build_fight_payload(s, {0: 1, 1: 2, 2: 3, 3: 4}, "p")
+    assert {fp[1]["r_source_fighter_url"], fp[2]["r_source_fighter_url"]} == {"u/bruno-fly", "u/bruno-mw"}
+
+
+def test_db_fighter_without_source_is_reported_not_written():
+    _, _, fighters, ident = fighters_of(identity_rows())
+    payload, summ = b2.build_fighter_payload(db_fighter_rows(["Ghost"]), fighters, ident, "p")
+    assert payload == {} and summ["db_fighters_without_source_name_match"] == 1
+
+
+def test_payload_hash_is_stable_and_order_independent():
+    a = {1: {"x": 1, "y": [1, 2]}, 2: {"x": None}}
+    b = {2: {"x": None}, 1: {"y": [1, 2], "x": 1}}
+    assert b2.stable_hash(a) == b2.stable_hash(b)
+    assert b2.stable_hash(a) != b2.stable_hash({1: {"x": 2, "y": [1, 2]}, 2: {"x": None}})
+
+
+# --------------------------------------------------------------------------- #
+# Hashes, read-only enforcement, end-to-end                                   #
+# --------------------------------------------------------------------------- #
+
+def write_csvs(tmp_path, rows):
+    s = src_df(rows)
+    orig = tmp_path / "orig.csv"
+    s.drop(columns=["_row", "date"]).to_csv(orig, index=False)
+    conv = pd.DataFrame({
+        "date": s["event_date"], "winner": s["winner"], "r_name": s["f_1_name"], "r_url": s["f_1_url"],
+        "b_name": s["f_2_name"], "b_url": s["f_2_url"], "num_rounds": s["num_rounds"],
+        "title_fight": s["title_fight"], "weight_class": s["weight_class"], "gender": s["gender"],
+        "result": s["result"], "result_details": s["result_details"],
+        "finish_round": s["finish_round"], "finish_time": s["finish_time"],
+    }).fillna(0)
+    c = tmp_path / "conv.csv"
+    conv.to_csv(c, index=False)
+    return str(orig), str(c), s
+
+
+@pytest.fixture()
+def sqlite_conn():
+    engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    with engine.connect() as conn:
+        yield conn
+
+
+def seed(conn, s, names):
+    for f in db_fights(s):
+        conn.execute(text("INSERT INTO fights (id,r_name,b_name,date,winner,weight_class) "
+                          "VALUES (:id,:r_name,:b_name,:date,:winner,:weight_class)"),
+                     {k: (str(v) if k == "date" else v) for k, v in f.items() if k != "method"})
+    for f in db_fighter_rows(names):
+        conn.execute(text("INSERT INTO fighters (id,name,weight_lbs,height_cm,reach_cm,age,wins,losses,draws,"
+                          "slpm,str_acc,str_def,td_avg,td_acc,td_def,sub_avg) VALUES "
+                          "(:id,:name,:weight_lbs,:height_cm,:reach_cm,:age,:wins,:losses,:draws,"
+                          ":slpm,:str_acc,:str_def,:td_avg,:td_acc,:td_def,:sub_avg)"), f)
+    conn.commit()
+
+
+def table_fingerprint(conn):
+    return {t: conn.exec_driver_sql(f"SELECT COUNT(*) FROM {t}").scalar()
+            for t in ("fights", "fighters", "predictions_log")}
+
+
+def test_source_hash_mismatch_aborts(tmp_path, sqlite_conn):
+    orig, conv, s = write_csvs(tmp_path, clean_rows())
+    with pytest.raises(b2.ReconcileError, match="hash mismatch"):
+        b2.run(orig, conv, sqlite_conn)                 # default expected hashes are the real ones
+    h = b2.verify_hashes(orig, conv, {"original": "0" * 64, "converted": "0" * 64})
+    assert not h["all_match"]
+
+
+def test_end_to_end_clean_run_is_pass_and_deterministic(tmp_path, sqlite_conn):
+    orig, conv, s = write_csvs(tmp_path, clean_rows())
+    seed(sqlite_conn, s, ["A", "B", "C", "D", "E", "F"])
+    before = table_fingerprint(sqlite_conn)
+    hashes = {"original": b2.sha256_file(orig), "converted": b2.sha256_file(conv)}
+    r1 = b2.run(orig, conv, sqlite_conn, expected_hashes=hashes)
+    r2 = b2.run(orig, conv, sqlite_conn, expected_hashes=hashes)
+    assert r1["assertion_totals"]["fail"] == 0, [a for a in r1["assertions"] if a["status"] != "PASS"]
+    assert r1["payload_hashes"] == r2["payload_hashes"]
+    assert r1["bout_reconciliation"]["matched"] == 3
+    assert r1["read_only_mode"] == "sqlite query_only=1"
+    assert table_fingerprint(sqlite_conn) == before     # nothing written
+
+
+def test_end_to_end_reports_failures(tmp_path, sqlite_conn):
+    orig, conv, s = write_csvs(tmp_path, clean_rows())
+    seed(sqlite_conn, s, ["A", "B", "C", "D", "E", "F"])
+    sqlite_conn.exec_driver_sql("PRAGMA query_only = OFF")
+    sqlite_conn.exec_driver_sql("UPDATE fights SET winner='Nobody' WHERE id=1")   # fixture tampering
+    sqlite_conn.commit()
+    hashes = {"original": b2.sha256_file(orig), "converted": b2.sha256_file(conv)}
+    rep = b2.run(orig, conv, sqlite_conn, expected_hashes=hashes)
+    assert rep["assertion_totals"]["fail"] >= 1
+    assert any(a["status"] == "FAIL" and "winner" in a["name"] for a in rep["assertions"])
+
+
+def test_read_only_transaction_blocks_writes_on_fixture(sqlite_conn):
+    b2.begin_read_only(sqlite_conn)
+    with pytest.raises(Exception):
+        sqlite_conn.exec_driver_sql("INSERT INTO fights (r_name,b_name,date) VALUES ('a','b','2020-01-01')")
+    sqlite_conn.rollback()
+
+
+@pytest.mark.parametrize("sql", [
+    "INSERT INTO fights VALUES (1)", "UPDATE fights SET winner='x'", "DELETE FROM fights",
+    "ALTER TABLE fights ADD COLUMN z int", "DROP TABLE fights", "TRUNCATE fights",
+    "SELECT 1; DELETE FROM fights", "WITH x AS (SELECT 1) DELETE FROM fights",
+])
+def test_run_select_rejects_everything_but_a_single_select(sqlite_conn, sql):
+    with pytest.raises(b2.ReadOnlyError):
+        b2.run_select(sqlite_conn, sql)
+
+
+def test_unsupported_dialect_refuses_to_read():
+    class Dialect:
+        name = "mysql"
+    class Conn:
+        dialect = Dialect()
+    with pytest.raises(b2.ReadOnlyError):
+        b2.begin_read_only(Conn())
+
+
+def test_module_contains_no_write_path():
+    src = open(b2.__file__, encoding="utf-8").read()
+    assert ".commit(" not in src and "sessionmaker" not in src and "Session(" not in src
+    # every SQL string literal executed by the tool is a SELECT/SHOW/read-only pragma
+    sql_literals = re.findall(r'(?:exec_driver_sql|run_select)\(\s*(?:conn,\s*)?"([^"]+)"', src)
+    for s in sql_literals:
+        assert re.match(r"^(SELECT|SHOW|SET TRANSACTION READ ONLY|PRAGMA query_only)", s, re.I), s
+    assert not re.search(r'"\s*(INSERT|UPDATE|DELETE|ALTER|DROP|TRUNCATE|CREATE)\b', src, re.I)
+    assert "method" not in b2.FIGHTER_SQL.split("FROM")[0]
+    assert "latest_features" not in b2.FIGHT_SQL + b2.FIGHTER_SQL
