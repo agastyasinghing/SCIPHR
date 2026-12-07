@@ -1,10 +1,11 @@
-# FTR-01B2-2P — Production Readiness Plan (revision R3)
+# FTR-01B2-2P — Production Readiness Plan (revision R4)
 
 **Mode:** planning only. Nothing here has been applied to production. Supabase was not contacted and no credentials were read.
 **Base checkpoint:** `ftr-01b2-2-additive-schema` @ `3ad00f3c0fd75aaf35e873d6d21f391b25472266` (B2-2 local migration approved; not reopened here).
 **R1:** addresses the review of `6025b64` (4 P1, 1 P2): §2 effective access, §3 role cutover, §5 service recovery, §6 target-bound gate, §4 consistent baseline, §7 approvals.
 **R2:** addresses the review of `e4e8522` (1 P1, 2 P2): production `down` data guard (§6.3), complete sequence state (§4.4), smoke-test write authorization (§3.6).
 **R3:** addresses the review of `038eb7f` (1 P2): every sequence comparison covers the complete canonical record (§4.4), not only `last_value` and `is_called`.
+**R4:** addresses the review of `7b58ec5` (1 P2): T6 also verifies what the `predictions_log.id` default actually computes (§3.6, default guard).
 
 **Labels**
 
@@ -328,6 +329,37 @@ ROLLBACK;
 ```
 Passes only if there is no error, `can_select` is true, `visible_rows` equals the owner's count, and the rows for `:fid` equal the owner's. If the table is empty, row visibility cannot be proven: record that, and require `rls_applies = false` or a matching `SELECT` policy.
 
+**Default guard (read-only).** The sequence record shows that the `id` default *depends on* the sequence, not what it *computes*: `nextval(seq) + 1000` leaves every property and dependency unchanged and produces a different id (**LOCAL**).
+```sql
+BEGIN TRANSACTION READ ONLY;
+SET LOCAL search_path = pg_catalog;          -- pg_get_expr then schema-qualifies anything outside pg_catalog
+SET LOCAL quote_all_identifiers = off;
+SELECT pg_get_expr(d.adbin, d.adrelid) AS default_expression,
+       to_regclass('public.predictions_log_id_seq')::oid AS sequence_oid,
+       format_type(a.atttypid, a.atttypmod) AS column_type, a.attidentity, a.attgenerated,
+       coalesce(
+         pg_get_expr(d.adbin, d.adrelid) = 'nextval(''public.predictions_log_id_seq''::regclass)'
+         AND a.atttypid = 'pg_catalog.int8'::regtype AND a.attidentity = '' AND a.attgenerated = ''
+         AND (SELECT count(*) = 1 AND bool_and(p.refobjid = to_regclass('public.predictions_log_id_seq'))
+              FROM pg_depend p
+              WHERE p.classid = 'pg_attrdef'::regclass AND p.objid = d.oid
+                AND p.refclassid = 'pg_class'::regclass AND p.deptype = 'n'),
+         false) AS direct_nextval
+FROM pg_attribute a
+JOIN pg_class c ON c.oid = a.attrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+WHERE n.nspname = 'public' AND c.relname = 'predictions_log' AND a.attname = 'id' AND NOT a.attisdropped;
+ROLLBACK;
+```
+- The comparison is **whole-string equality** with the one intended expression, `nextval('public.predictions_log_id_seq'::regclass)`, under the fixed settings above. No substring or pattern matching.
+- That constant is the standard. **A captured baseline never defines what is safe:** an unsafe default already present at baseline fails here and cannot be approved. The approved record then adds that nothing changed since approval.
+- The dependency condition ties the expression to the OID of `public.predictions_log_id_seq`, so a same-named sequence in another schema does not pass. `sequence_oid` detects a drop-and-recreate within one database; OIDs differ between a database and its restored copy.
+- Anything else fails: arithmetic, wrapper functions, casts, `CASE`, another function or sequence, no default, an identity or generated column. If production legitimately differs (for example an identity column), T6 stops and the procedure is revised and reviewed first.
+- **Not covered:** a `BEFORE INSERT` trigger or a rule on `predictions_log` can also change the id while the guard passes (**LOCAL** for a trigger). The step 4 comparison would then fail after the row is written. Review the §8 and I9 outputs for such objects before approving T6.
+
+This check concerns only the T6 smoke test. The B2 migration SQL does not touch `predictions_log`.
+
 **T6 — one request, one approval, one row.** `/predict` is the only endpoint that writes to the database (**SOURCE**; `/predict/simple` does not log).
 1. Preconditions: explicit approval for this one request; **no other client can reach `/predict`** (use a non-publicly-routed instance of the same build and runtime configuration, or blocked ingress; **UNVERIFIED** how the host provides this); no other writer. Without this, "exactly one row" cannot be shown.
 2. Run the canonical sequence record (§4.2) and record `count(*)` and `max(id)`. For `public.predictions_log_id_seq` **all** of these must hold:
@@ -336,7 +368,9 @@ Passes only if there is no error, `can_select` is true, `visible_rows` equals th
    - `owned_by` and `used_by_default` are both exactly `public.predictions_log.id`;
    - the **whole row** equals the approved record: the §4.4 baseline during phases 8–9, or, for an earlier T6, the record captured and approved with that request's H12-5a.
 
-   **If any condition fails, or the record cannot be read: STOP. Do not send the request.** Only when all hold is the expected id `last_value + 1` if `is_called`, else `last_value`.
+2a. Run the **default guard** below, immediately before the request. It must return exactly one row with `direct_nextval = true`, and `default_expression` and `sequence_oid` equal to the approved record.
+
+   **If any condition in step 2 or 2a fails, or either query cannot be run: STOP before `POST /predict`.** Only when all hold is the expected id `last_value + 1` if `is_called`, else `last_value`.
 3. Send exactly one `POST /predict` **with a `fight_id`**. No automatic retries.
 4. Passes only if, as the owner: the count rose by exactly one; the new row has the expected generated id and the requested fighters; the canonical record is unchanged except that this sequence's `last_value`/`is_called` moved by exactly that one value.
 5. Logs for the request contain none of: `predictions_log_insert_failed`, `Intelligence module 'value_bet' failed`, `Intelligence module 'sharp_money' failed`, `context build failed`.
@@ -442,7 +476,7 @@ sha256sum sciphr_public_<UTC>.dump sciphr_roles_<UTC>.sql
 Then `ROLLBACK` session A. Use client tools of major version 17 or later; supply passwords by prompt or protected password file. Do **not** pass `--no-owner` or `--no-privileges` to `pg_dump`. Roles are cluster-wide and not covered by the snapshot. **UNVERIFIED:** whether Supabase permits `pg_dumpall --roles-only`; if not, rebuild roles from the §5.1 captures.
 
 ### 4.3 Proof that the dump matches the approved baseline
-The backup manifest records: snapshot id, UTC start and end, project reference, server and client versions, file sizes and SHA-256, §4.2 counts and digests, the **complete canonical sequence record** (every row and every column, §4.4; this is S0), and the §5.1 capture hashes. The manifest is hashed; that hash goes into the approval record.
+The backup manifest records: snapshot id, UTC start and end, project reference, server and client versions, file sizes and SHA-256, §4.2 counts and digests, the **complete canonical sequence record** (every row and every column, §4.4; this is S0), the §3.6 default-guard result (`default_expression`, `sequence_oid`, `direct_nextval = true`), and the §5.1 capture hashes. A baseline whose guard is not true is not approvable. The manifest is hashed; that hash goes into the approval record.
 Correspondence is **proven** only when the restored copy (§5.3) reproduces every §4.2 count and digest exactly. A matching file hash alone proves only that the file did not change.
 
 ### 4.4 Sequence state
@@ -544,12 +578,13 @@ If `--no-owner` is unavoidable (for example a role cannot be created), ownership
 - [ ] The canonical sequence record equals the manifest exactly (S2): same inventory, owners, `owned_by` and `used_by_default`, data type, start, increment, min, max, cache, cycle, `last_value`, `is_called`, all readable. Any difference fails the rehearsal; the cause is explained before a retry from a fresh restore.
 - [ ] Equivalent security behaviour: same owners, ACLs, column ACLs, policies, memberships as captured.
 - [ ] Backend started with the **actual runtime role name and attributes** against the copy.
+- [ ] The §3.6 default guard returns `direct_nextval = true` on the copy, with `default_expression` equal to the manifest (OIDs are not compared across databases).
 - [ ] T1, T2, T3, T5 (`GET`) and T4 (direct SQL) pass; counts, digests and the canonical sequence record unchanged afterwards.
 - [ ] `anon` and `authenticated` are refused for reads, writes, TRUNCATE and sequence use; a role without a policy sees no rows.
 - [ ] A table and a function created by the owner give public roles nothing (default ACL test).
 - [ ] `b2_schema status` → `LEGACY`; `up`, `down`, `up` succeed with unchanged digests and canonical sequence record; T1–T5 pass after `up`.
 - [ ] With one B2 value populated on the copy, `down` refuses and changes nothing; with it cleared, `down` succeeds.
-- [ ] Last: one T6-style `/predict` with a `fight_id` (a write to the disposable copy) (after the §3.6 sequence preconditions) inserts exactly one row with the expected generated id.
+- [ ] Last: one T6-style `/predict` with a `fight_id` (a write to the disposable copy) (after the §3.6 sequence preconditions and default guard) inserts exactly one row with the expected generated id.
 
 The local runner accepts the copy because it is loopback and disposable-named. Do not run `b2_schema_rehearsal` on it (that harness builds synthetic data). Delete the copy and unencrypted dumps afterwards. Store retained dumps encrypted, outside Git, in two places.
 
@@ -575,6 +610,7 @@ Order of preference: (a) `down` through the gate, only if the B2 objects are at 
 | Action and window | `up` or `down`; UTC start and end |
 | Evidence | Backup manifest SHA-256; restore rehearsal report SHA-256 |
 | Baseline | Row counts, legacy digests, the complete canonical sequence record (§4.4), for `down` the B2 populated-row counts (must be zero), and a hash of the catalog plus security state (columns, constraints, indexes, dependencies, owners, ACLs, policies) |
+| Prediction id default | §3.6 default-guard result: `default_expression`, `sequence_oid`, `direct_nextval = true` |
 | Authority | Approver, approval time, expiry, one-time identifier |
 
 ### 6.2 Behaviour
@@ -586,10 +622,10 @@ Order of preference: (a) `down` through the gate, only if the B2 objects are at 
   1. Re-check project, endpoint, TLS, database identity and role on this connection.
   2. Check expiry against the server clock; the identifier has not been used.
   3. State is exactly the approved one (`LEGACY` for `up`, `APPLIED` for `down`).
-  4. Catalog and security hash, row counts, legacy digests and the **complete canonical sequence record** (S4: inventory, owners, associations, every parameter, `last_value`, `is_called`) equal the approved baseline. **Any drift, missing, extra or unreadable sequence rejects before the DDL.**
+  4. Catalog and security hash, row counts, legacy digests and the **complete canonical sequence record** (S4: inventory, owners, associations, every parameter, `last_value`, `is_called`) equal the approved baseline. **Any drift, missing, extra or unreadable sequence rejects before the DDL.** The §3.6 default guard must also be true and equal the approval record.
   4a. For `down`: run the B2 data guard (§6.3). **Any non-NULL B2 value rejects, before any destructive SQL.**
   5. Execute only the approved, hash-pinned SQL.
-  6. Postconditions: expected state; object fingerprint unchanged; counts, legacy digests and the complete canonical sequence record (S5, compared with the approval record) unchanged; after `up`, all 28 columns NULL in every row; security state unchanged for existing objects; expiry still valid.
+  6. Postconditions: expected state; object fingerprint unchanged; counts, legacy digests and the complete canonical sequence record (S5, compared with the approval record) unchanged; the default guard still true and unchanged; after `up`, all 28 columns NULL in every row; security state unchanged for existing objects; expiry still valid.
   7. Commit only if all pass; otherwise roll back.
 - Reuse `load_sql`, `inspect_state`, `object_fingerprint` and `b2_data_rows` unchanged.
 - No `--allow-data-loss` in production.
@@ -618,7 +654,7 @@ H12 is "authority to run writes against Supabase (backup first)" (B2-A §12). **
 | H12-3a | 3 | Stage replacement role, grants, policies (path B) | Write | §3.2 results; local rehearsal |
 | H12-3b | 3 | Revoke, enable RLS, default ACLs | Write | Register; path A entry or path B step 3 passed; §2.2 record |
 | H12-4 | 4 | Change `DATABASE_URL`, restart | Config | New role verified |
-| H12-5a | 5 or 9 | Exactly **one** `POST /predict` with a `fight_id` (T6); one approval per request, no retry | **Write** | No other client can reach `/predict`; §3.6 sequence preconditions met (increment 1, cache 1, owner, association, approved record); before-values recorded; keep-or-delete decision |
+| H12-5a | 5 or 9 | Exactly **one** `POST /predict` with a `fight_id` (T6); one approval per request, no retry | **Write** | No other client can reach `/predict`; §3.6 sequence preconditions met (increment 1, cache 1, owner, association, approved record); default guard true, with its `default_expression` and `sequence_oid` recorded in this approval and re-run immediately before the request; before-values recorded; keep-or-delete decision |
 | H12-5b | 5 | Delete a test row; rotate keys (each separately) | Write / config | Reason |
 | H12-5c | 5 | Declare public access contained | No | Register fully resolved and verified |
 | H12-6a | 6 | Write freeze: suspend API and jobs, drain sessions; T6 is the only later exception | Config | Window |
@@ -764,6 +800,23 @@ These replace the sequence comparisons reported for R1 and R2 above, which looke
 With the reproduction applied to the restored copy, `last_value`/`is_called` stayed equal while the next generated id was 44 instead of 43. Drift cases other than that one ran in rolled-back transactions.
 
 **Not run:** the production gate (does not exist), so S4/S5 under a lock are unimplemented and untested; the T6 preconditions as an automated check; drift by a concurrent session; anything on Supabase.
+
+### R4 checks (one disposable 17.12 cluster, synthetic data)
+The default-guard query is the one in §3.6. Inserts and `setval` ran on the disposable database only.
+
+| Case | Guard (`direct_nextval`) | Observed |
+|---|---|---|
+| A. Direct `nextval` | true | predicted id 43, actual 43; unchanged with `search_path = public` and `quote_all_identifiers = on` in the session |
+| B. `nextval(seq) + 1000` | false | canonical sequence record unchanged; actual id 1043 |
+| C. `* 2`, `+ 0`, `abs`, `coalesce`, `greatest`, `CASE`, integer cast, text-based name, two calls, user function `public.nextval`, constant | false (each) | — |
+| D. Default missing | false | — |
+| E. Another sequence; same name in another schema | false (each) | — |
+| Identity column | false | — |
+| F. `+ 1000` already present at baseline | false | equal to its own baseline, still not approvable |
+| Sequence dropped and recreated under the same name | true | same expression, different `sequence_oid`, so it differs from an approved record |
+| **Limitation:** `BEFORE INSERT` trigger adding 1000 | **true** | actual id 1043; not caught by this guard |
+
+**Not run:** the guard through a pooler; a rule on `predictions_log`; the production gate; anything on Supabase.
 
 ## 12. Open human decisions and unverified prerequisites
 
