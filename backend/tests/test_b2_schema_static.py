@@ -250,3 +250,18 @@ def test_apply_forward_with_hostile_engine_is_refused_without_connecting():
 ])
 def test_only_the_internal_pg17_attver_option_is_tolerated(options, version, unowned):
     assert b2s.has_unowned_options(options, version) is unowned
+
+
+# ------------------------- R3: per-column settings ---------------------------- #
+
+@pytest.mark.parametrize("args,expected", [
+    ((-1, "x", "x", "", 160002), []), ((None, "x", "x", "", 170012), []), ((-1, "p", "p", "", 160002), []),
+    ((42, "x", "x", "", 160002), ["statistics"]), ((42, "x", "x", "", 170012), ["statistics"]),
+    ((0, "x", "x", "", 160002), ["statistics"]), ((0, "x", "x", "", 170012), ["statistics"]),
+    ((None, "x", "x", "", 160002), ["statistics"]), ((-1, "x", "x", "", 170012), ["statistics"]),
+    ((-1, "p", "x", "", 160002), ["storage"]), ((None, "m", "x", "", 170012), ["storage"]),
+    ((-1, "x", "x", "p", 160002), ["compression"]), ((None, "x", "x", "l", 170012), ["compression"]),
+    ((42, "p", "x", "p", 160002), ["statistics", "storage", "compression"]),
+])
+def test_only_the_observed_column_setting_defaults_are_clean(args, expected):
+    assert b2s.changed_column_settings(*args) == expected

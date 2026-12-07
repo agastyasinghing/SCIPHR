@@ -218,5 +218,25 @@ Alternating-address tests need `listen_addresses=127.0.0.1,127.0.0.2`; the one t
 
 ### 11.4 Limitations
 - `CREATE`/`DROP DATABASE` cannot run in a transaction, so a local statement-level proxy that switches backends between statements on one client connection is not detected.
-- Pre-existing, not changed here: per-column statistics target, storage mode and compression set on a B2 column are not read by the ownership check, so rollback would drop them with the column.
+- Per-column statistics target, storage mode and compression were not checked in R2; closed in R3 (§12).
 - The production gate, backup procedure, Supabase schema/version comparison and H12 sign-off remain open (§8–9). Supabase and production were never contacted.
+
+---
+
+## 12. R3 — column settings protected during rollback (FTR-01B2-2-R3)
+
+**Finding (P2), reproduced on 16.2 and 17.12:** after `up`, `SET STATISTICS 42`, `SET STORAGE PLAIN` or `SET COMPRESSION pglz` on a B2 column left the state `APPLIED`, and `down` dropped the column with the setting.
+
+**Observed clean values for all 28 columns after `ADD COLUMN`:**
+
+| `pg_attribute` | 16.2 | 17.12 |
+|---|---|---|
+| `attstattarget` | `-1` | `NULL` |
+| `attstorage` | the column type's `pg_type.typstorage` (`x` for text, jsonb, char(1); `p` for the rest) | same |
+| `attcompression` | empty | empty |
+
+**Corrected behaviour (`changed_column_settings`):** any other value yields `UNOWNED_COLUMN_ATTRIBUTE:<table>.<column>:statistics|storage|compression` and state `INCONSISTENT`, under the same exclusive lock as the other ownership checks, so `up` and `down` refuse. `--allow-data-loss` does not override it. A setting returned to its default is clean again. Settings on legacy columns do not block.
+
+**Results (OBSERVED, identical counts on 16.2 and 17.12):** static 78 · PostgreSQL schema 109 (none skipped) · reconciliation 121 · profile isolation 25 · rollback/ownership subset 43 · full backend **1031 passed** with the test database, 922 passed + 109 skipped without · rehearsal A-I passed. Coverage: statistics on all 28 columns; storage and compression on the 19 text, jsonb and char(1) columns (the other types accept neither). No `sciphr_*` database left on either server.
+
+**Limitations:** the storage and compression tests use `PLAIN` and `pglz`; other values are covered by the no-database predicate tests only. A column or index comment edited after `up` is not compared and would be lost on rollback. Other limitations in §11.4 still apply. Supabase and production were never contacted.

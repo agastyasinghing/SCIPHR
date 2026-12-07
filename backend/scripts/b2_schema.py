@@ -322,7 +322,9 @@ _REL_SQL = text(
 _ATTR_SQL = text(
     "SELECT a.attname, a.attidentity::text, a.attgenerated::text, a.attacl IS NOT NULL, "
     "a.attoptions, a.attfdwoptions IS NOT NULL, a.attislocal, a.attinhcount, "
-    "(SELECT pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum) "
+    "(SELECT pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum), "
+    "a.attstattarget, a.attstorage::text, "
+    "(SELECT t.typstorage::text FROM pg_type t WHERE t.oid = a.atttypid), a.attcompression::text "
     "FROM pg_attribute a WHERE a.attrelid = ('public.' || :t)::regclass AND a.attnum > 0 "
     "AND NOT a.attisdropped AND a.attname = ANY(:cols)")
 _DEP_SQL = text(
@@ -346,13 +348,26 @@ def has_unowned_options(attoptions: Optional[List[str]], server_version_num: int
                 and _INTERNAL_ATTVER_RE.fullmatch(attoptions[0]) is not None)
 
 
+def changed_column_settings(stattarget: Optional[int], storage: str, type_storage: str,
+                            compression: str, server_version_num: int) -> List[str]:
+    """Per-column settings (SET STATISTICS / STORAGE / COMPRESSION) that differ from what
+    ADD COLUMN leaves behind.  Observed on 16.2 and 17.12: the unset statistics target is -1
+    before PostgreSQL 17 and NULL from 17; storage is the column type's own pg_type.typstorage;
+    compression is the empty char."""
+    unset_target = None if server_version_num >= 170000 else -1
+    return [label for label, changed in (("statistics", stattarget != unset_target),
+                                         ("storage", storage != type_storage),
+                                         ("compression", compression != "")) if changed]
+
+
 def b2_column_findings(conn, manifest: Dict[str, Any]) -> Dict[str, Any]:
     """Everything that hangs off the B2 columns, split into owned and UNOWNED.
 
     Owned = exactly the manifest's two indexes on their one column.  Anything else that
     depends on a B2 column (extra index, CHECK/FK/UNIQUE constraint, default expression,
     view, trigger, statistics object, publication column list, sequence, ...) or any
-    non-plain column attribute (default, identity, generated, ACL, options, inheritance)
+    non-plain column attribute (default, identity, generated, ACL, options, inheritance,
+    statistics target, storage mode, compression)
     is UNOWNED: DROP COLUMN would delete it silently, so it makes the state INCONSISTENT.
     """
     owned = {(i["table"], i["columns"][0], f"index {i['name']}") for i in manifest["new_indexes"]}
@@ -361,8 +376,11 @@ def b2_column_findings(conn, manifest: Dict[str, Any]) -> Dict[str, Any]:
     version = int(conn.execute(text("SELECT current_setting('server_version_num')")).scalar())
     for table, cols in manifest["new_columns"].items():
         names = [c["name"] for c in cols]
-        for (n, ident, gen, acl, opts, fdw, local, inh, default) in conn.execute(
+        for (n, ident, gen, acl, opts, fdw, local, inh, default,
+             stattarget, storage, type_storage, compression) in conn.execute(
                 _ATTR_SQL, {"t": table, "cols": names}).all():
+            issues += [f"UNOWNED_COLUMN_ATTRIBUTE:{table}.{n}:{label}" for label in
+                       changed_column_settings(stattarget, storage, type_storage, compression, version)]
             for label, bad in (("default", default is not None), ("identity", ident not in ("", None)),
                                ("generated", gen not in ("", None)), ("acl", acl), ("options", has_unowned_options(opts, version) or fdw),
                                ("inheritance", (not local) or inh != 0)):

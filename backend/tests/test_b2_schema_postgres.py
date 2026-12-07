@@ -527,6 +527,9 @@ EXTRA = {
     "E7_extended_statistics": ["CREATE STATISTICS st_extra ON sex, sex_basis FROM fighters"],
     "E8_column_option": ["ALTER TABLE fighters ALTER COLUMN sex SET (n_distinct = 5)"],
     "E9_inherited_column_option": ["ALTER TABLE fights ALTER COLUMN division_std SET (n_distinct_inherited = -0.5)"],
+    "E10_statistics_target": ["ALTER TABLE fighters ALTER COLUMN source_provenance SET STATISTICS 42"],
+    "E11_storage_mode": ["ALTER TABLE fighters ALTER COLUMN source_provenance SET STORAGE PLAIN"],
+    "E12_compression": ["ALTER TABLE fighters ALTER COLUMN source_provenance SET COMPRESSION pglz"],
 }
 
 
@@ -540,7 +543,7 @@ def extra_fingerprint(engine):
             "views": c.execute(text("SELECT viewname, definition FROM pg_views WHERE schemaname='public' ORDER BY 1")).all(),
             "triggers": c.execute(text("SELECT tgname FROM pg_trigger WHERE NOT tgisinternal ORDER BY 1")).all(),
             "stats": c.execute(text("SELECT stxname FROM pg_statistic_ext ORDER BY 1")).all(),
-            "column_options": c.execute(text("SELECT attrelid::regclass::text, attname, attoptions::text FROM pg_attribute WHERE attrelid IN ('public.fighters'::regclass,'public.fights'::regclass) AND attnum > 0 ORDER BY 1,2")).all(),
+            "column_options": c.execute(text("SELECT attrelid::regclass::text, attname, attoptions::text, attstattarget, attstorage::text, attcompression::text FROM pg_attribute WHERE attrelid IN ('public.fighters'::regclass,'public.fights'::regclass) AND attnum > 0 ORDER BY 1,2")).all(),
             "fighters": c.execute(text("SELECT md5(f::text) FROM fighters f ORDER BY id")).all(),
             "fights": c.execute(text("SELECT md5(f::text) FROM fights f ORDER BY id")).all(),
         }
@@ -843,4 +846,56 @@ def test_user_option_beside_the_internal_one_is_refused_then_allowed_once_reset(
     run(pg, "ALTER TABLE fighters ALTER COLUMN sex SET (n_distinct = 5)")
     assert state(pg)["issues"] == ["UNOWNED_COLUMN_ATTRIBUTE:fighters.sex:options"]
     run(pg, "ALTER TABLE fighters ALTER COLUMN sex RESET (n_distinct)")
+    assert b2s.apply_rollback(pg)["after"] == "LEGACY"
+
+
+# =========================================================================== #
+# R3 — statistics target, storage mode and compression on every B2 column      #
+# =========================================================================== #
+
+TOASTABLE = {"text", "jsonb", "character"}          # only these accept a non-PLAIN storage or compression
+
+
+def column_settings():
+    for table, cols in M["new_columns"].items():
+        for c in cols:
+            yield table, c["name"], "statistics", "SET STATISTICS 42", "SET STATISTICS -1"
+            if c["data_type"] in TOASTABLE:
+                yield table, c["name"], "storage", "SET STORAGE PLAIN", "SET STORAGE EXTENDED"
+                yield table, c["name"], "compression", "SET COMPRESSION pglz", "SET COMPRESSION default"
+
+
+def test_each_setting_on_each_b2_column_is_detected_and_reversible(pg):
+    b2s.apply_forward(pg)
+    assert state(pg)["status"] == "APPLIED" and state(pg)["issues"] == []      # clean defaults, all 28 columns
+    seen = []
+    for table, column, label, change, undo in column_settings():
+        run(pg, f"ALTER TABLE {table} ALTER COLUMN {column} {change}")
+        st = state(pg)
+        assert st["status"] == "INCONSISTENT", (table, column, label)
+        assert st["issues"] == [f"UNOWNED_COLUMN_ATTRIBUTE:{table}.{column}:{label}"]
+        run(pg, f"ALTER TABLE {table} ALTER COLUMN {column} {undo}")
+        assert state(pg)["status"] == "APPLIED", (table, column, label)
+        seen.append(label)
+    assert (seen.count("statistics"), seen.count("storage"), seen.count("compression")) == (28, 19, 19)
+    assert b2s.apply_rollback(pg)["after"] == "LEGACY"
+    assert b2s.apply_forward(pg)["after"] == "APPLIED"
+
+
+@pytest.mark.parametrize("label,change", [("statistics", "SET STATISTICS 42"), ("storage", "SET STORAGE PLAIN"),
+                                          ("compression", "SET COMPRESSION pglz")])
+def test_rollback_refusal_keeps_setting_and_data_with_either_flag(pg, label, change):
+    b2s.apply_forward(pg)
+    run(pg, f"ALTER TABLE fighters ALTER COLUMN source_provenance {change}")
+    run(pg, "UPDATE fighters SET source_provenance = 'kept'")               # populated: the flag still must not help
+    before = snap(pg), extra_fingerprint(pg)
+    for allow in (False, True):
+        with pytest.raises(b2s.MigrationError, match=f"UNOWNED_COLUMN_ATTRIBUTE:fighters.source_provenance:{label}"):
+            b2s.apply_rollback(pg, allow_data_loss=allow)
+    assert (snap(pg), extra_fingerprint(pg)) == before
+
+
+def test_settings_on_legacy_columns_do_not_block(pg):
+    run(pg, "ALTER TABLE fighters ALTER COLUMN name SET STATISTICS 42")
+    b2s.apply_forward(pg)
     assert b2s.apply_rollback(pg)["after"] == "LEGACY"
