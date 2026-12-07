@@ -1,8 +1,9 @@
-# FTR-01B2-2P — Production Readiness Plan (revision R1)
+# FTR-01B2-2P — Production Readiness Plan (revision R2)
 
 **Mode:** planning only. Nothing here has been applied to production. Supabase was not contacted and no credentials were read.
 **Base checkpoint:** `ftr-01b2-2-additive-schema` @ `3ad00f3c0fd75aaf35e873d6d21f391b25472266` (B2-2 local migration approved; not reopened here).
 **R1:** addresses the review of `6025b64` (4 P1, 1 P2): §2 effective access, §3 role cutover, §5 service recovery, §6 target-bound gate, §4 consistent baseline, §7 approvals.
+**R2:** addresses the review of `e4e8522` (1 P1, 2 P2): production `down` data guard (§6.3), complete sequence state (§4.4), smoke-test write authorization (§3.6).
 
 **Labels**
 
@@ -204,7 +205,7 @@ Added per register entry, never blanket: `REVOKE role FROM anon|authenticated`; 
 `FORCE ROW LEVEL SECURITY` is not used. RLS does not restrict TRUNCATE, so the revokes are required. The global function default affects every future function of that role, in all schemas; confirm that is acceptable.
 
 ### 2.6 Verification (phase 5)
-Re-run I1–I8: no row may remain for a public role unless the register accepts it. Test with the `anon` key against the Data API (if still enabled): reads, writes and RPC calls are refused. Create nothing in production to test default ACLs; test those on the restored copy (§5.4). Review Supabase logs and all 9 prediction logs for unexplained writes; compare data with the pinned source (`b2_reconcile`, read-only, separately approved). Rotate keys if exposure is possible (separately approved).
+Re-run I1–I8: no row may remain for a public role unless the register accepts it. With the `anon` key against the Data API (if still enabled), attempt **reads only**: they must be refused. Do not attempt writes, TRUNCATE or RPC calls in production, because one that is wrongly allowed would take effect; prove those denials with `has_table_privilege`/`has_function_privilege` (I3–I5) here and by actual attempts on the restored copy (§5.4). Create nothing in production to test default ACLs; test those on the restored copy (§5.4). Review Supabase logs and all 9 prediction logs for unexplained writes; compare data with the pinned source (`b2_reconcile`, read-only, separately approved). Rotate keys if exposure is possible (separately approved).
 
 ## 3. Backend role cutover (PROPOSED)
 
@@ -250,9 +251,9 @@ Notes: `BYPASSRLS` skips policies but **not** grants, so a `BYPASSRLS` role can 
 
 ### 3.3 Path A — the existing role keeps access
 **Entry:** every row `survives_revoke = true`; schema USAGE true; no required table `subject_to_rls = true`; no required privilege depends on membership in `anon`/`authenticated`.
-1. Rehearse §2.5 on a local database reproducing the I1–I8 results; run §3.2 and §3.6 there.
+1. Rehearse §2.5 on a local database reproducing the I1–I8 results; run §3.2 and the §3.6 tests there.
 2. In an approved window, run §2.5 plus register statements in one transaction.
-3. Re-run §3.2 (all still true), then §3.6.
+3. Re-run §3.2 (all still true), then T1–T5 and T7. T6 only under its own approval.
 
 Moving to a least-privilege role later is optional here and uses path B steps 1–3.
 
@@ -278,8 +279,8 @@ COMMIT;
 Policies are inert until RLS is enabled and depend on no column.
 
 2. **Verify the new role** with its real connection string and pooler mode: §3.2 shows `has_now` and `survives_revoke` true.
-3. **Cut over** (phase 4, own approval): change `DATABASE_URL`, restart, run §3.6. The old credential stays unchanged.
-4. **Revoke** (phase 3, own approval): run §2.5, then §3.6 again. Policies now apply to `sciphr_api`.
+3. **Cut over** (phase 4, own approval): change `DATABASE_URL`, restart, run T1–T5 (T6 only under its own approval). The old credential stays unchanged.
+4. **Revoke** (phase 3, own approval): run §2.5, then T1–T5 and T7 again (a further T6 needs a further approval). Policies now apply to `sciphr_api`.
 
 Maintenance scripts use a separate owner credential that is not deployed with the API.
 
@@ -293,24 +294,50 @@ If public access must be cut before path B is ready, phase 2 (§2.4) is the inde
 | §3.1 role cannot be identified, or §3.2 differs between the dashboard configuration and what was tested | Abort before any write |
 | Any statement fails or hits `lock_timeout` | The transaction rolls back; do not retry without the cause |
 | Path B step 2 fails | Do not cut over; drop the staged policies, grants and role (own approval) |
+| T6 fails, or its outcome is unclear | **Do not send a second request** under the same approval. Check the table and logs, then seek a new approval |
 | Smoke test fails after cutover, **before** the revoke | Restore the previous `DATABASE_URL`, restart, re-test |
 | Smoke test fails **after** the revoke | The previous role may no longer work: do not assume switching back helps. Fix the missing grant or policy for the runtime role; if needed `DISABLE ROW LEVEL SECURITY` on the affected table only, or grant the missing privilege to the previous role from the §2.2 record, then switch back |
 
 Never restore write access for `anon`, `authenticated` or `PUBLIC`. Keep the old credential until phase 5 passes.
 
 ### 3.6 Smoke tests (against the deployed runtime role)
-| # | Test | Passes only if |
-|---|---|---|
-| T1 | Application restart | Logs show `db_connected`, `model_loaded`, `orchestrator_ready`; no permission or RLS error |
-| T2 | Fighter reads | `GET /fighters` returns the expected count (not empty); a known fighter's profile shows stored values |
-| T3 | Fight reads | `GET /fighter/{name}/history` returns known bouts. RLS without a policy returns **zero rows, not an error** |
-| T4 | Odds queries | The exact `value_bet` and `sharp_money` SELECTs on `odds_history` run as the runtime role without error, and the row count equals the owner's count (zero rows is only valid if the table is empty). A `/predict` with a `fight_id` leaves no `value_bet` or `sharp_money` error in the logs |
-| T5 | Historical scorecard | `GET /historical-scorecard` `total` equals the owner's `count(*)` |
-| T6 | **Persisted** prediction insert | One `/predict` adds exactly one row, found by the owner, with a new generated `id`; no `predictions_log_insert_failed` in logs |
-| T7 | Public denial | §2.6 |
 
-`/health` and an HTTP 200 from `/predict` prove none of T2–T6.
-**T6 is a production write and needs its own approval.** The row appears in the public scorecard. Decide beforehand whether it stays; deleting it is another approved write, by the owner (the API role cannot delete).
+| # | Kind | Test | Passes only if |
+|---|---|---|---|
+| T1 | read-only | Application restart | Logs show `db_connected`, `model_loaded`, `orchestrator_ready`; no permission or RLS error |
+| T2 | read-only | Fighter reads (`GET`) | `GET /fighters` returns the expected count (not empty); a known fighter's profile shows stored values |
+| T3 | read-only | Fight reads (`GET`) | `GET /fighter/{name}/history` returns known bouts. RLS without a policy returns **zero rows, not an error** |
+| T4 | read-only | Odds access, **direct SQL only** | Below. **No `/predict` request and no HTTP endpoint** |
+| T5 | read-only | Historical scorecard (`GET`) | `GET /historical-scorecard` `total` equals the owner's `count(*)` |
+| T6 | **production write** | One authorized `/predict` | Below |
+| T7 | read-only | Public denial | §2.6 |
+
+**T4.** Connect with the deployed runtime configuration. Pick `:fid`, preferably a `fight_id` that has rows (`SELECT fight_id, count(*) FROM public.odds_history GROUP BY 1 ORDER BY 2 DESC LIMIT 5;`, run as the owner and as the runtime role). The two data queries are the ones in `value_bet.py` and `sharp_money.py` (**SOURCE**):
+```sql
+BEGIN TRANSACTION READ ONLY;
+SELECT current_user, has_table_privilege('public.odds_history', 'SELECT') AS can_select,
+       row_security_active('public.odds_history') AS rls_applies;
+SELECT policyname, roles, cmd, qual FROM pg_policies WHERE schemaname = 'public' AND tablename = 'odds_history';
+SELECT count(*) AS visible_rows FROM public.odds_history;
+SELECT fighter_name, american_odds, implied_probability, is_opening_line, recorded_at
+FROM public.odds_history WHERE fight_id = :fid ORDER BY recorded_at DESC;
+SELECT fighter_name, implied_probability, is_opening_line, recorded_at
+FROM public.odds_history WHERE fight_id = :fid ORDER BY recorded_at ASC;
+ROLLBACK;
+```
+Passes only if there is no error, `can_select` is true, `visible_rows` equals the owner's count, and the rows for `:fid` equal the owner's. If the table is empty, row visibility cannot be proven: record that, and require `rls_applies = false` or a matching `SELECT` policy.
+
+**T6 — one request, one approval, one row.** `/predict` is the only endpoint that writes to the database (**SOURCE**; `/predict/simple` does not log).
+1. Preconditions: explicit approval for this one request; **no other client can reach `/predict`** (use a non-publicly-routed instance of the same build and runtime configuration, or blocked ingress; **UNVERIFIED** how the host provides this); no other writer. Without this, "exactly one row" cannot be shown.
+2. Record `count(*)`, `max(id)` and `last_value`, `is_called` of `predictions_log_id_seq`. With increment 1 and cache 1 (§4.4), the expected id is `last_value + 1` if `is_called`, else `last_value`.
+3. Send exactly one `POST /predict` **with a `fight_id`**. No automatic retries.
+4. Passes only if, as the owner: the count rose by exactly one; the new row has the expected generated id and the requested fighters; `last_value`/`is_called` moved by exactly that one value.
+5. Logs for the request contain none of: `predictions_log_insert_failed`, `Intelligence module 'value_bet' failed`, `Intelligence module 'sharp_money' failed`, `context build failed`.
+6. Record the row id and the decision to keep it or delete it.
+
+The same request exercises the `value_bet` and `sharp_money` paths: with a `fight_id` and a built fighter context they run their queries (**SOURCE**). **The response cannot show a failure:** both fall back to neutral results, and a failed insert still returns HTTP 200. Absence of the log messages is the available evidence; there is no success log line. **UNVERIFIED:** whether statement logging can give positive evidence.
+
+`/health` and an HTTP 200 prove none of T2–T6. A failed insert may still consume a sequence value. The row appears in the public scorecard; deleting it is a separate approved write by the owner (the API role cannot delete), and the sequence does not go back.
 
 ## 4. Consistent baseline and backup (PROPOSED)
 
@@ -318,11 +345,13 @@ Never restore write access for `anon`, `authenticated` or `PUBLIC`. Keep the old
 From the baseline until the migration commits or is abandoned:
 - API suspended (or otherwise unable to insert), `migrate_csv.py`, `resolve_outcomes.py`, `seed_scorecard.py` and any odds writer stopped;
 - no manual or dashboard edits; public access already contained (phases 2–5);
-- confirmed with `pg_stat_activity`: no other client transaction writing.
+- confirmed with `pg_stat_activity`: no other client transaction writing, and **runtime and maintenance sessions closed**, not merely idle (writers drained). Keep them drained until unfreeze.
+- no client may call `nextval` or `setval`. Neither the exported snapshot nor table locks stop a sequence from advancing (§4.4).
+- **The only planned write exception is T6** (§3.6), under its own approval, after the post-migration comparisons and before public traffic resumes.
 
 Suspending the API is a configuration change needing approval. `max(id)` is **not** a freeze: a transaction can obtain a lower `id` and commit later, and updates and deletes do not move it.
 
-If the freeze is broken, discard the baseline and dump and start again.
+If the freeze is broken, or any §4.4 comparison differs, discard the baseline and dump and start again.
 
 ### 4.2 One snapshot for checksums and dump
 Even under a freeze, use one exported snapshot so correspondence does not depend on the freeze. Needs a direct or session connection, not the transaction pooler. The role must own the tables or bypass RLS.
@@ -355,8 +384,15 @@ UNION ALL SELECT 'predictions_log', count(*), md5(string_agg(md5(t::text), '' OR
 UNION ALL SELECT 'odds_history', count(*), md5(string_agg(md5(t::text), '' ORDER BY id)) FROM public.odds_history t
 UNION ALL SELECT 'narrative_outcomes', count(*), md5(string_agg(md5(t::text), '' ORDER BY id)) FROM public.narrative_outcomes t;
 
--- Sequences are not transactional and not covered by the snapshot; the freeze is what makes these stable.
-SELECT schemaname, sequencename, last_value FROM pg_sequences WHERE schemaname = 'public' ORDER BY 2;
+-- Sequence state: NOT transactional and NOT part of the snapshot (see 4.4). pg_sequences.last_value alone is not enough.
+SELECT 'public.event_fights_id_seq' AS sequence, last_value, is_called FROM public.event_fights_id_seq
+UNION ALL SELECT 'public.events_id_seq', last_value, is_called FROM public.events_id_seq
+UNION ALL SELECT 'public.fighters_id_seq', last_value, is_called FROM public.fighters_id_seq
+UNION ALL SELECT 'public.fights_id_seq', last_value, is_called FROM public.fights_id_seq
+UNION ALL SELECT 'public.narrative_outcomes_id_seq', last_value, is_called FROM public.narrative_outcomes_id_seq
+UNION ALL SELECT 'public.odds_history_id_seq', last_value, is_called FROM public.odds_history_id_seq
+UNION ALL SELECT 'public.predictions_log_id_seq', last_value, is_called FROM public.predictions_log_id_seq
+ORDER BY 1;
 ```
 `fights` and `fighters` list legacy columns explicitly, so the query is valid before and after the migration. An empty table gives a NULL digest.
 
@@ -369,8 +405,43 @@ sha256sum sciphr_public_<UTC>.dump sciphr_roles_<UTC>.sql
 Then `ROLLBACK` session A. Use client tools of major version 17 or later; supply passwords by prompt or protected password file. Do **not** pass `--no-owner` or `--no-privileges` to `pg_dump`. Roles are cluster-wide and not covered by the snapshot. **UNVERIFIED:** whether Supabase permits `pg_dumpall --roles-only`; if not, rebuild roles from the §5.1 captures.
 
 ### 4.3 Proof that the dump matches the approved baseline
-The backup manifest records: snapshot id, UTC start and end, project reference, server and client versions, file sizes and SHA-256, §4.2 counts, digests and sequence values, and the §5.1 capture hashes. The manifest is hashed; that hash goes into the approval record.
+The backup manifest records: snapshot id, UTC start and end, project reference, server and client versions, file sizes and SHA-256, §4.2 counts and digests, each sequence's `last_value` **and** `is_called` with its parameters (§4.4), and the §5.1 capture hashes. The manifest is hashed; that hash goes into the approval record.
 Correspondence is **proven** only when the restored copy (§5.3) reproduces every §4.2 count and digest exactly. A matching file hash alone proves only that the file did not change.
+
+### 4.4 Sequence state
+`setval(seq, 42, false)` and `setval(seq, 42, true)` both leave `last_value = 42`, but the next id is 42 in the first case and 43 in the second (**LOCAL**). Never run `setval` or `nextval` on production for any check.
+
+**Inventory first** (read-only). The result must list exactly the sequences queried in §4.2, all readable; otherwise stop and correct the query from this output, using the quoted names it returns:
+```sql
+SELECT format('%I.%I', n.nspname, c.relname) AS sequence, pg_get_userbyid(c.relowner) AS owner,
+       (SELECT format('%I.%I.%I', tn.nspname, t.relname, a.attname) FROM pg_depend d
+        JOIN pg_class t ON t.oid = d.refobjid JOIN pg_namespace tn ON tn.oid = t.relnamespace
+        JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
+        WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype IN ('a', 'i') LIMIT 1) AS owned_by,
+       q.seqstart, q.seqincrement, q.seqmin, q.seqmax, q.seqcache, q.seqcycle,
+       has_sequence_privilege(c.oid, 'SELECT') AS readable
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_sequence q ON q.seqrelid = c.oid
+WHERE n.nspname = 'public'
+   OR c.oid IN (SELECT d.refobjid FROM pg_depend d JOIN pg_attrdef f ON f.oid = d.objid AND d.classid = 'pg_attrdef'::regclass
+                JOIN pg_class t ON t.oid = f.adrelid
+                WHERE t.relnamespace = 'public'::regnamespace AND d.refclassid = 'pg_class'::regclass)
+ORDER BY 1;
+```
+Expected from `models.py` (**SOURCE**): one per table, 7 in all; **UNVERIFIED** on production. Any `seqcache` above 1 means an open session may hold unissued values, which is why sessions must be closed.
+
+**Compare both values at every point** (writers drained throughout):
+
+| Point | When | Must equal |
+|---|---|---|
+| S0 | Baseline, before the dump | recorded in the manifest |
+| S1 | After `pg_dump` finishes | S0 (`pg_dump` reads sequences outside the snapshot) |
+| S2 | Restored copy, before any write to it | S0, and the next id must exceed the table's `max(id)` |
+| S3 | At approval | S0; goes into the approval record |
+| S4 | Gate, under the migration lock, before the SQL | approval record |
+| S5 | Gate, after the SQL, before commit | S4 |
+| S6 | Acceptance, before T6 and before unfreeze | S5; after T6 only `predictions_log_id_seq` has moved, by one |
+
+Any other difference rejects the step. Because a sequence can advance independently of any lock, S4 and S5 detect drift but cannot prevent it; prevention is the drained writers.
 
 ## 5. Service recovery (PROPOSED)
 
@@ -410,7 +481,7 @@ The dependency query will not see references inside function bodies; read those 
 
 ### 5.2 Platform backups and recovery point
 **UNVERIFIED:** plan tier, daily backup availability and retention, point-in-time recovery (PITR), who may trigger a restore, restore duration, and whether a restore goes to the same project or a new one.
-Record before phase 8: recovery point of each option and what is lost with it. For this dump, everything written after the snapshot is lost; under the freeze that is nothing until the API resumes. After resumption, every new `predictions_log` row is at risk: export newer rows before any restore. For PITR or daily backups, state the granularity and age actually available. Also state an acceptable downtime.
+Record before phase 8: recovery point of each option and what is lost with it. For this dump, everything written after the snapshot is lost; under the freeze that is nothing until the API resumes (apart from an authorized T6 row). After resumption, every new `predictions_log` row is at risk: export newer rows before any restore. For PITR or daily backups, state the granularity and age actually available. Also state an acceptable downtime.
 
 ### 5.3 Restore into an isolated environment
 `--no-owner` is **not** used for the rehearsal: it would make the restoring user own everything, so owner-based access and RLS exemption would no longer resemble production.
@@ -419,7 +490,7 @@ Record before phase 8: recovery point of each option and what is lost with it. F
 3. Create database `sciphr_rehearsal_prodcopy`; install required extensions in their recorded schemas; create stubs for cross-schema dependencies (§5.1), each listed. In that empty database `DROP SCHEMA public;` so the dump can create it.
 4. `pg_restore --exit-on-error --dbname=sciphr_rehearsal_prodcopy <dump>` as a local superuser. Any ownership or grant error stops the rehearsal.
 5. Re-apply what the dump does not carry: default ACLs, role and database settings, database-level grants, schema ownership and ACL where different.
-6. Run §4.2 (counts, digests, sequences) and the I1–I8 and §5.1 queries; compare with production captures. Explain every difference; an unexplained one fails the rehearsal.
+6. Run §4.2 (counts, digests, and both sequence values: point S2) and the I1–I8 and §5.1 queries; compare with production captures. Explain every difference; an unexplained one fails the rehearsal.
 
 Observed with `pg_dump --schema=public` (**LOCAL**), so check each explicitly:
 - **Global default ACLs are not restored.**
@@ -437,20 +508,24 @@ ORDER BY 1, 7, 8;
 
 If `--no-owner` is unavoidable (for example a role cannot be created), ownership must be re-applied with explicit `ALTER … OWNER TO` from the capture and re-compared, and the rehearsal records the deviation.
 
-### 5.4 Rehearsal acceptance — all required
+### 5.4 Rehearsal acceptance — all required, in this order
 - [ ] Exact baseline counts and digests.
+- [ ] Every sequence's `last_value` **and** `is_called` equal the manifest (S2). A wrong value is repaired only on the copy, and the cause is explained before a retry.
 - [ ] Equivalent security behaviour: same owners, ACLs, column ACLs, policies, memberships as captured.
 - [ ] Backend started with the **actual runtime role name and attributes** against the copy.
-- [ ] Read-only API smoke tests T1–T5 pass.
-- [ ] A `/predict` inserts a row with a generated `id` greater than the restored maximum.
+- [ ] T1, T2, T3, T5 (`GET`) and T4 (direct SQL) pass; counts, digests and sequences unchanged afterwards.
 - [ ] `anon` and `authenticated` are refused for reads, writes, TRUNCATE and sequence use; a role without a policy sees no rows.
 - [ ] A table and a function created by the owner give public roles nothing (default ACL test).
-- [ ] `b2_schema status` → `LEGACY`; `up`, `down`, `up` succeed with unchanged digests; T1–T5 pass after `up`.
+- [ ] `b2_schema status` → `LEGACY`; `up`, `down`, `up` succeed with unchanged digests and sequences; T1–T5 pass after `up`.
+- [ ] With one B2 value populated on the copy, `down` refuses and changes nothing; with it cleared, `down` succeeds.
+- [ ] Last: one T6-style `/predict` with a `fight_id` (a write to the disposable copy) inserts exactly one row with the expected generated id.
 
 The local runner accepts the copy because it is loopback and disposable-named. Do not run `b2_schema_rehearsal` on it (that harness builds synthetic data). Delete the copy and unencrypted dumps afterwards. Store retained dumps encrypted, outside Git, in two places.
 
 ### 5.5 Recovering production
-Order of preference: (a) `down` through the gate if only B2 objects are at fault; (b) platform PITR or snapshot restore; (c) restore into a **new** project or database following §5.3, verify §5.4, then repoint the backend and platform settings. Never restore over the live schema in place. Each is a separate H12 approval.
+Order of preference: (a) `down` through the gate, only if the B2 objects are at fault **and all 28 B2 columns are NULL** (§6.3); (b) platform PITR or snapshot restore; (c) restore into a **new** project or database following §5.3, verify §5.4, then repoint the backend and platform settings. Never restore over the live schema in place. Each is a separate H12 approval.
+
+**Populated B2 data:** once any B2 value exists (for example after a future backfill), the gate's `down` is not an option and no approval makes it one. Removing B2 objects then needs its own explicitly reviewed data-preservation or recovery procedure: what is exported and how it is verified, how it can be reloaded, and who approves it. (b) and (c) also discard B2 values written after their recovery point; account for that in the same review.
 
 **Status: no restore has been performed from a production dump. Recovery is not proven.**
 
@@ -468,7 +543,7 @@ Order of preference: (a) `down` through the gate if only B2 objects are at fault
 | Code | Migration commit SHA; manifest version; up and down SQL SHA-256; gate program commit |
 | Action and window | `up` or `down`; UTC start and end |
 | Evidence | Backup manifest SHA-256; restore rehearsal report SHA-256 |
-| Baseline | Row counts, legacy digests, sequence values, and a hash of the catalog plus security state (columns, constraints, indexes, dependencies, owners, ACLs, policies) |
+| Baseline | Row counts, legacy digests, every sequence's `last_value` and `is_called` with parameters, for `down` the B2 populated-row counts (must be zero), and a hash of the catalog plus security state (columns, constraints, indexes, dependencies, owners, ACLs, policies) |
 | Authority | Approver, approval time, expiry, one-time identifier |
 
 ### 6.2 Behaviour
@@ -476,18 +551,28 @@ Order of preference: (a) `down` through the gate if only B2 objects are at fault
 - Default action is read-only `status`. A write also requires typing the project reference.
 - Before connecting: record, hashes, commit and window checks.
 - One connection, one transaction, direct (preferred) or session mode.
-- **Under the lock** (`fighters`, `fights` exclusive; the other five tables locked against writes), in this order:
+- **Under the lock** (`fighters`, `fights` `ACCESS EXCLUSIVE`; the other five tables locked against writes; `SET LOCAL row_security = off`, so a filtered read errors instead of looking empty). Table locks do **not** hold sequences still. In this order:
   1. Re-check project, endpoint, TLS, database identity and role on this connection.
   2. Check expiry against the server clock; the identifier has not been used.
   3. State is exactly the approved one (`LEGACY` for `up`, `APPLIED` for `down`).
-  4. Catalog and security hash, row counts and legacy digests equal the approved baseline. **Any drift rejects.**
+  4. Catalog and security hash, row counts, legacy digests and both values of every sequence (S4) equal the approved baseline. **Any drift rejects.**
+  4a. For `down`: run the B2 data guard (§6.3). **Any non-NULL B2 value rejects, before any destructive SQL.**
   5. Execute only the approved, hash-pinned SQL.
-  6. Postconditions: expected state; object fingerprint unchanged; counts and legacy digests unchanged; after `up`, all 28 columns NULL in every row; security state unchanged for existing objects; expiry still valid.
+  6. Postconditions: expected state; object fingerprint unchanged; counts, legacy digests and sequence state (S5) unchanged; after `up`, all 28 columns NULL in every row; security state unchanged for existing objects; expiry still valid.
   7. Commit only if all pass; otherwise roll back.
-- Reuse `load_sql`, `inspect_state` and `object_fingerprint` unchanged.
+- Reuse `load_sql`, `inspect_state`, `object_fingerprint` and `b2_data_rows` unchanged.
 - No `--allow-data-loss` in production.
 - Never print connection strings. Write a timestamped record of identities, states and digests.
 - Tested on disposable local PostgreSQL, including every refusal path, then reviewed independently.
+
+### 6.3 Production `down` data guard (required)
+- Call `b2_data_rows()` from `scripts/b2_schema.py` on the gate's own connection, **after** the exclusive locks are held and in the same transaction as the SQL. It counts rows with any non-NULL value among all 28 manifest columns (15 `fights`, 13 `fighters`).
+- Any count above zero: **refuse**. Execute no destructive SQL, roll back, leave the state `APPLIED` and the data intact, and record the refusal (time, action, approval identifier, per-table counts; no row contents).
+- **No override:** no `--allow-data-loss` equivalent, no environment switch, and no field of any approval record can bypass it. An approval for `down` authorizes only a data-free `down`.
+- `row_security = off` is required: a role subject to RLS would otherwise count zero rows (**LOCAL**).
+- An empty string, zero, `false` or a JSON `null` literal in `divisions_fought` is data, not NULL.
+
+The local runner's own `down` keeps its `--allow-data-loss` flag for disposable databases only; it cannot target production.
 
 **UNVERIFIED:** how TLS can be confirmed through a pooler (server-side `pg_stat_ssl` describes only the last hop), and whether a Supabase non-production project is available for testing the gate.
 
@@ -502,17 +587,17 @@ H12 is "authority to run writes against Supabase (backup first)" (B2-A §12). **
 | H12-3a | 3 | Stage replacement role, grants, policies (path B) | Write | §3.2 results; local rehearsal |
 | H12-3b | 3 | Revoke, enable RLS, default ACLs | Write | Register; path A entry or path B step 3 passed; §2.2 record |
 | H12-4 | 4 | Change `DATABASE_URL`, restart | Config | New role verified |
-| H12-5a | 5 | Prediction smoke-test insert (T6), each occurrence | Write | Decision on keeping the row |
+| H12-5a | 5 or 9 | Exactly **one** `POST /predict` with a `fight_id` (T6); one approval per request, no retry | **Write** | No other client can reach `/predict`; before-values recorded; keep-or-delete decision |
 | H12-5b | 5 | Delete a test row; rotate keys (each separately) | Write / config | Reason |
 | H12-5c | 5 | Declare public access contained | No | Register fully resolved and verified |
-| H12-6a | 6 | Write freeze (suspend API and jobs) | Config | Window |
+| H12-6a | 6 | Write freeze: suspend API and jobs, drain sessions; T6 is the only later exception | Config | Window |
 | H12-6b | 6 | Take the dump and captures | No (reads production data) | Storage and handling plan |
 | — | 7 | Gate implementation and independent review | Code only | Separate ticket |
-| H12-8 | 8 | Apply `up` once, in the recorded window | Write | §5.4 passed on the dump being referenced; approval record (§6.1) |
-| H12-9 | 9 | Accept result and lift the freeze | Config | Gate record; state `APPLIED`; digests equal; T1–T5; T6 under H12-5a |
-| H12-R | any | `down`, restore, or other recovery | Write | Reason; comment capture (§9); backup |
+| H12-8 | 8 | Apply `up` once, in the recorded window | Write | §5.4 passed on the dump being referenced; S0–S3 equal; approval record (§6.1) |
+| H12-9 | 9 | Accept result and lift the freeze | Config | Gate record; state `APPLIED`; digests and sequences equal; T1–T5; then T6 under its own H12-5a; then S6 and digests (excluding the T6 row) |
+| H12-R | any | `down` (data-free only, §6.3), restore, or other recovery | Write | Reason; B2 population counts; comment capture (§9); backup. Populated B2 data needs a separately reviewed procedure, not this approval |
 
-Window for phases 6–9: freeze → baseline and dump from one snapshot → restore and verify that dump → approve → `up` → accept → unfreeze. If the freeze cannot span the restore rehearsal, rehearse the procedure earlier, then repeat dump and verification inside the window; the gate rejects any drift.
+Window for phases 6–9: freeze → baseline and dump from one snapshot → restore and verify that dump → approve → `up` → T1–T5 and comparisons with public traffic still blocked → T6 (own approval) → final comparisons → unfreeze. If the freeze cannot span the restore rehearsal, rehearse the procedure earlier, then repeat dump and verification inside the window; the gate rejects any drift.
 
 **Backfill (B2-3 onward)** needs new decisions and approvals, including final H1 and H2. **Consumer switching** stays under H13.
 
@@ -611,6 +696,26 @@ PostgreSQL 17.12 (EDB Windows), two disposable loopback clusters, synthetic data
 
 **Not run:** anything on Supabase or through a pooler or the Data API; a dump of production; backend start-up or API smoke tests against a restored copy; PITR or platform backups; the production gate (it does not exist). **Production recovery is not proven.**
 
+### R2 checks (one disposable 17.12 cluster, synthetic data)
+The production gate does not exist; its `down` guard was exercised through a throwaway local sketch that calls `b2_data_rows()` under the exclusive lock.
+
+| Check | Result |
+|---|---|
+| Each of the 28 B2 columns populated in turn (including empty string, zero, `false`, JSON `null`) | sketch refused 28/28; no `down` SQL ran; state `APPLIED` and the value intact |
+| `b2_data_rows()` as a role subject to RLS | counted **zero** despite data; with `row_security = off` it errored |
+| All B2 values NULL | `down` succeeded |
+| `setval(42, false)` / `setval(42, true)` | same `last_value`; next ids 42 / 43 |
+| §4.4 inventory | the 7 sequences of the §4.2 query, readable; cache 1, increment 1 |
+| Dump and restore | digests and both sequence values equal |
+| `is_called` flipped on the copy | detected by the §4.2 query; a `last_value`-only comparison did not detect it |
+| T4 SQL as a runtime role | rows returned; digests and sequences unchanged; an INSERT inside the read-only transaction was rejected |
+| `GET` smoke endpoints and `/predict/simple` | no row written |
+| One `/predict` with `fight_id` (real API and orchestrator, **mocked predictor**) | HTTP 200, exactly one row, expected id, no failure logs |
+| Same with `odds_history` SELECT revoked | still **HTTP 200** and one row; both module-failure messages logged |
+| Same with INSERT revoked | still **HTTP 200**, no row; `predictions_log_insert_failed` logged |
+
+**Not run:** a sequence advancing during a dump; ingress blocking or a non-public instance; the real model in `/predict`; anything on Supabase.
+
 ## 12. Open human decisions and unverified prerequisites
 
 1. Which role and endpoint does the deployed `DATABASE_URL` use (decides path A or B)?
@@ -618,7 +723,7 @@ PostgreSQL 17.12 (EDB Windows), two disposable loopback clusters, synthetic data
 3. Which register entries, if any, may be accepted rather than removed?
 4. Is changing the global function default for the creating roles acceptable?
 5. Is an API outage acceptable for cutover and for the freeze window?
-6. Keep or delete smoke-test prediction rows?
+6. Keep or delete each T6 row? How will public traffic be kept off `/predict` during T6?
 7. What platform backup and PITR exist, and what data loss and downtime are acceptable?
 8. Does anything outside this repository use the database, including an `odds_history` writer?
 9. Who approves each H12 step?
