@@ -1,4 +1,4 @@
-# FTR-01B2-2P — Production Readiness Plan (revision R4)
+# FTR-01B2-2P — Production Readiness Plan (revision R5)
 
 **Mode:** planning only. Nothing here has been applied to production. Supabase was not contacted and no credentials were read.
 **Base checkpoint:** `ftr-01b2-2-additive-schema` @ `3ad00f3c0fd75aaf35e873d6d21f391b25472266` (B2-2 local migration approved; not reopened here).
@@ -6,6 +6,7 @@
 **R2:** addresses the review of `e4e8522` (1 P1, 2 P2): production `down` data guard (§6.3), complete sequence state (§4.4), smoke-test write authorization (§3.6).
 **R3:** addresses the review of `038eb7f` (1 P2): every sequence comparison covers the complete canonical record (§4.4), not only `last_value` and `is_called`.
 **R4:** addresses the review of `7b58ec5` (1 P2): T6 also verifies what the `predictions_log.id` default actually computes (§3.6, default guard).
+**R5:** addresses the review of `3781622` (1 P2): T6 is refused before the request if an insert trigger or rule could change what the insert does (§3.6, insert-behaviour gate).
 
 **Labels**
 
@@ -356,9 +357,87 @@ ROLLBACK;
 - That constant is the standard. **A captured baseline never defines what is safe:** an unsafe default already present at baseline fails here and cannot be approved. The approved record then adds that nothing changed since approval.
 - The dependency condition ties the expression to the OID of `public.predictions_log_id_seq`, so a same-named sequence in another schema does not pass. `sequence_oid` detects a drop-and-recreate within one database; OIDs differ between a database and its restored copy.
 - Anything else fails: arithmetic, wrapper functions, casts, `CASE`, another function or sequence, no default, an identity or generated column. If production legitimately differs (for example an identity column), T6 stops and the procedure is revised and reviewed first.
-- **Not covered:** a `BEFORE INSERT` trigger or a rule on `predictions_log` can also change the id while the guard passes (**LOCAL** for a trigger). The step 4 comparison would then fail after the row is written. Review the §8 and I9 outputs for such objects before approving T6.
+- **The default guard alone is not enough:** insert triggers and rules can change or redirect the insert while it passes. The insert-behaviour gate below is also required.
 
 This check concerns only the T6 smoke test. The B2 migration SQL does not touch `predictions_log`.
+
+**Insert-behaviour gate (read-only).** A `BEFORE INSERT` trigger can change the id, and an `ON INSERT DO INSTEAD` rule can persist no row and write elsewhere, with the default guard still passing (**LOCAL**). Run this **over a connection using exactly the deployed runtime configuration**, because `session_replication_role` decides which objects fire:
+```sql
+BEGIN TRANSACTION READ ONLY;
+SET LOCAL search_path = pg_catalog;
+SET LOCAL quote_all_identifiers = off;
+WITH target AS (
+  SELECT c.oid, c.relkind, c.relispartition, c.relhassubclass, c.relowner
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = 'public' AND c.relname = 'predictions_log'
+), items AS (
+  SELECT 'table' AS kind, t.oid AS object_oid, 'public.predictions_log' AS name, NULL::text AS enabled,
+         NULL::text AS timing, NULL::text AS level, false AS builtin_fk_check,
+         format('relkind=%s partition=%s children=%s owner=%s', t.relkind, t.relispartition, t.relhassubclass,
+                pg_get_userbyid(t.relowner)) AS definition,
+         NULL::oid AS function_oid, NULL::text AS function_identity, NULL::text AS function_owner,
+         NULL::boolean AS security_definer, NULL::text AS function_settings, NULL::text AS function_language,
+         NULL::text AS function_acl, NULL::text AS function_definition
+  FROM target t
+  UNION ALL
+  SELECT 'trigger', g.oid, g.tgname::text, g.tgenabled::text,
+         CASE WHEN g.tgtype & 64 <> 0 THEN 'INSTEAD OF' WHEN g.tgtype & 2 <> 0 THEN 'BEFORE' ELSE 'AFTER' END,
+         CASE WHEN g.tgtype & 1 <> 0 THEN 'ROW' ELSE 'STATEMENT' END,
+         coalesce(g.tgisinternal AND fn.nspname = 'pg_catalog' AND f.proname = 'RI_FKey_check_ins'
+                  AND k.contype = 'f' AND k.conrelid = g.tgrelid, false),
+         format('internal=%s %s', g.tgisinternal, pg_get_triggerdef(g.oid)),
+         f.oid, f.oid::regprocedure::text, pg_get_userbyid(f.proowner)::text, f.prosecdef, f.proconfig::text,
+         l.lanname::text, f.proacl::text, pg_get_functiondef(f.oid)
+  FROM target t
+  JOIN pg_trigger g ON g.tgrelid = t.oid AND g.tgtype & 4 <> 0              -- INSERT triggers only
+  JOIN pg_proc f ON f.oid = g.tgfoid
+  JOIN pg_namespace fn ON fn.oid = f.pronamespace
+  JOIN pg_language l ON l.oid = f.prolang
+  LEFT JOIN pg_constraint k ON k.oid = g.tgconstraint
+  UNION ALL
+  SELECT 'rule', r.oid, r.rulename::text, r.ev_enabled::text,
+         CASE WHEN r.is_instead THEN 'INSTEAD' ELSE 'ALSO' END, 'STATEMENT', false, pg_get_ruledef(r.oid),
+         NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+  FROM target t
+  JOIN pg_rewrite r ON r.ev_class = t.oid AND r.ev_type = '3'                -- INSERT rules only
+), judged AS (
+  SELECT i.*, current_setting('session_replication_role') AS replication_role,
+         i.kind <> 'table' AND (i.enabled = 'A'
+           OR (i.enabled = 'O' AND current_setting('session_replication_role') <> 'replica')
+           OR (i.enabled = 'R' AND current_setting('session_replication_role') = 'replica')) AS fires
+  FROM items i
+)
+SELECT j.*,
+       (j.fires AND NOT j.builtin_fk_check) AS blocking,
+       count(*) FILTER (WHERE j.fires AND NOT j.builtin_fk_check) OVER () AS blocking_count,
+       (j.replication_role = 'origin'
+        AND count(*) FILTER (WHERE j.kind = 'table' AND j.definition LIKE 'relkind=r partition=f children=f %') OVER () = 1
+        AND count(*) FILTER (WHERE j.fires AND NOT j.builtin_fk_check) OVER () = 0) AS gate_clean,
+       md5(string_agg(md5(ROW(j.*)::text), '') OVER (ORDER BY j.kind, j.name
+             ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)) AS fingerprint
+FROM judged j
+ORDER BY j.kind, j.name;
+ROLLBACK;
+```
+How to read it:
+- Every row carries `gate_clean`, `blocking_count`, `replication_role` and the `fingerprint` of the whole inventory. **No rows, an error, or no `table` row: stop.**
+- `fires` follows PostgreSQL: enabled `A` always; `O` unless the mode is `replica`; `R` only in `replica`; `D` never. Disabled objects are listed (so a later change alters the fingerprint) but do not block. Update, delete and truncate objects are not listed.
+- The only tolerated internal trigger is the built-in foreign-key insert check of a constraint on this table (`predictions_log` has two foreign keys, **SOURCE**). Any other internal trigger blocks.
+- The mode must be `origin`. Also review `SELECT * FROM pg_db_role_setting` for the runtime role and database, and the deployed connection options.
+
+**Policy — fail closed.**
+- **Preferred:** `gate_clean = true`. No active insert trigger or rule other than the foreign-key checks.
+- Otherwise **stop**, unless every `blocking` row has been reviewed and approved as a named exception. An exception records the object's identity, definition, function definition and attributes, what it does, why it is acceptable, who approved it, and evidence from an **isolated restored database with equivalent security settings** that one `/predict` yields exactly one `predictions_log` row with the expected id and **no unapproved side effect** (compare every table, every sequence, and any external effect the code can have).
+- An object that redirects, suppresses or duplicates the insert, or changes the id, **cannot** be an exception.
+- With an exception, T6 requires the set of `blocking` rows to equal the approved set exactly and the fingerprint to equal the approved one.
+- **Presence in a baseline proves nothing.** Two identical captures show that nothing changed, not that it is safe.
+- Never drop or disable a production object to make this pass; that would be a separate reviewed and approved change.
+
+**Before approving H12-5a:** capture the complete output, review every `blocking` row, and attach the output, fingerprint and any exception records to that one request's approval.
+
+**Immediately before each `POST /predict`:** re-run the gate and the sequence record and default guard. Require the same fingerprint, `replication_role` and definitions, and no additional blocking row. **Any difference or unverifiable result: stop before the request. No automatic retries.** Run the gate again after the request; a changed fingerprint makes the T6 result untrusted.
+
+**Limits.** The window must exclude other DDL, function changes and writers: the check and the request are separate, so a change made between them is not prevented (the post-request run only detects one that is still there). The fingerprint covers the trigger function itself, not functions, tables or settings it reads, nor the binary behind a C function, which is why an exception needs the isolated test and review of everything it calls. Defaults of other columns, check constraints, index expressions and RLS policies can also run code during an insert; this gate does not inspect them (see §5.1 and I9).
 
 **T6 — one request, one approval, one row.** `/predict` is the only endpoint that writes to the database (**SOURCE**; `/predict/simple` does not log).
 1. Preconditions: explicit approval for this one request; **no other client can reach `/predict`** (use a non-publicly-routed instance of the same build and runtime configuration, or blocked ingress; **UNVERIFIED** how the host provides this); no other writer. Without this, "exactly one row" cannot be shown.
@@ -579,12 +658,13 @@ If `--no-owner` is unavoidable (for example a role cannot be created), ownership
 - [ ] Equivalent security behaviour: same owners, ACLs, column ACLs, policies, memberships as captured.
 - [ ] Backend started with the **actual runtime role name and attributes** against the copy.
 - [ ] The §3.6 default guard returns `direct_nextval = true` on the copy, with `default_expression` equal to the manifest (OIDs are not compared across databases).
+- [ ] The §3.6 insert-behaviour gate, run on the copy with the runtime role, matches production's capture in verdict, replication mode and every non-built-in definition (OIDs, internal trigger names and the fingerprint differ between databases). Every exception is exercised here before it can be approved.
 - [ ] T1, T2, T3, T5 (`GET`) and T4 (direct SQL) pass; counts, digests and the canonical sequence record unchanged afterwards.
 - [ ] `anon` and `authenticated` are refused for reads, writes, TRUNCATE and sequence use; a role without a policy sees no rows.
 - [ ] A table and a function created by the owner give public roles nothing (default ACL test).
 - [ ] `b2_schema status` → `LEGACY`; `up`, `down`, `up` succeed with unchanged digests and canonical sequence record; T1–T5 pass after `up`.
 - [ ] With one B2 value populated on the copy, `down` refuses and changes nothing; with it cleared, `down` succeeds.
-- [ ] Last: one T6-style `/predict` with a `fight_id` (a write to the disposable copy) (after the §3.6 sequence preconditions and default guard) inserts exactly one row with the expected generated id.
+- [ ] Last: one T6-style `/predict` with a `fight_id` (a write to the disposable copy) (after the §3.6 sequence preconditions, default guard and insert-behaviour gate) inserts exactly one row with the expected generated id.
 
 The local runner accepts the copy because it is loopback and disposable-named. Do not run `b2_schema_rehearsal` on it (that harness builds synthetic data). Delete the copy and unencrypted dumps afterwards. Store retained dumps encrypted, outside Git, in two places.
 
@@ -611,6 +691,7 @@ Order of preference: (a) `down` through the gate, only if the B2 objects are at 
 | Evidence | Backup manifest SHA-256; restore rehearsal report SHA-256 |
 | Baseline | Row counts, legacy digests, the complete canonical sequence record (§4.4), for `down` the B2 populated-row counts (must be zero), and a hash of the catalog plus security state (columns, constraints, indexes, dependencies, owners, ACLs, policies) |
 | Prediction id default | §3.6 default-guard result: `default_expression`, `sequence_oid`, `direct_nextval = true` |
+| Prediction insert behaviour | §3.6 gate output and fingerprint, replication mode, and any exception records |
 | Authority | Approver, approval time, expiry, one-time identifier |
 
 ### 6.2 Behaviour
@@ -622,10 +703,10 @@ Order of preference: (a) `down` through the gate, only if the B2 objects are at 
   1. Re-check project, endpoint, TLS, database identity and role on this connection.
   2. Check expiry against the server clock; the identifier has not been used.
   3. State is exactly the approved one (`LEGACY` for `up`, `APPLIED` for `down`).
-  4. Catalog and security hash, row counts, legacy digests and the **complete canonical sequence record** (S4: inventory, owners, associations, every parameter, `last_value`, `is_called`) equal the approved baseline. **Any drift, missing, extra or unreadable sequence rejects before the DDL.** The §3.6 default guard must also be true and equal the approval record.
+  4. Catalog and security hash, row counts, legacy digests and the **complete canonical sequence record** (S4: inventory, owners, associations, every parameter, `last_value`, `is_called`) equal the approved baseline. **Any drift, missing, extra or unreadable sequence rejects before the DDL.** The §3.6 default guard must also be true and equal the approval record, and the insert-behaviour inventory (read on the gate connection) must show the approved objects and definitions; the runtime replication mode is checked by the §3.6 run, not by the gate connection.
   4a. For `down`: run the B2 data guard (§6.3). **Any non-NULL B2 value rejects, before any destructive SQL.**
   5. Execute only the approved, hash-pinned SQL.
-  6. Postconditions: expected state; object fingerprint unchanged; counts, legacy digests and the complete canonical sequence record (S5, compared with the approval record) unchanged; the default guard still true and unchanged; after `up`, all 28 columns NULL in every row; security state unchanged for existing objects; expiry still valid.
+  6. Postconditions: expected state; object fingerprint unchanged; counts, legacy digests and the complete canonical sequence record (S5, compared with the approval record) unchanged; the default guard still true and unchanged; the insert-behaviour inventory unchanged; after `up`, all 28 columns NULL in every row; security state unchanged for existing objects; expiry still valid.
   7. Commit only if all pass; otherwise roll back.
 - Reuse `load_sql`, `inspect_state`, `object_fingerprint` and `b2_data_rows` unchanged.
 - No `--allow-data-loss` in production.
@@ -654,7 +735,7 @@ H12 is "authority to run writes against Supabase (backup first)" (B2-A §12). **
 | H12-3a | 3 | Stage replacement role, grants, policies (path B) | Write | §3.2 results; local rehearsal |
 | H12-3b | 3 | Revoke, enable RLS, default ACLs | Write | Register; path A entry or path B step 3 passed; §2.2 record |
 | H12-4 | 4 | Change `DATABASE_URL`, restart | Config | New role verified |
-| H12-5a | 5 or 9 | Exactly **one** `POST /predict` with a `fight_id` (T6); one approval per request, no retry | **Write** | No other client can reach `/predict`; §3.6 sequence preconditions met (increment 1, cache 1, owner, association, approved record); default guard true, with its `default_expression` and `sequence_oid` recorded in this approval and re-run immediately before the request; before-values recorded; keep-or-delete decision |
+| H12-5a | 5 or 9 | Exactly **one** `POST /predict` with a `fight_id` (T6); one approval per request, no retry | **Write** | No other client can reach `/predict`; §3.6 sequence preconditions met (increment 1, cache 1, owner, association, approved record); default guard true, with its `default_expression` and `sequence_oid` recorded in this approval and re-run immediately before the request; insert-behaviour gate captured with the runtime configuration, every blocking row reviewed (none preferred), its fingerprint and any exception records attached, and re-run immediately before the request; a window with no other DDL, function change or writer; before-values recorded; keep-or-delete decision |
 | H12-5b | 5 | Delete a test row; rotate keys (each separately) | Write / config | Reason |
 | H12-5c | 5 | Declare public access contained | No | Register fully resolved and verified |
 | H12-6a | 6 | Write freeze: suspend API and jobs, drain sessions; T6 is the only later exception | Config | Window |
@@ -705,6 +786,8 @@ WHERE l.relation IN ('public.fighters'::regclass, 'public.fights'::regclass);
 | Transaction pooler | Not for migration or backup | Session settings and held snapshots are not dependable |
 
 Expected from `models.py` (**SOURCE**): `fighters` — primary key, unique index `ix_fighters_name`; `fights` — primary key, `uq_fight (r_name, b_name, date)`, `ix_fights_r_name`, `ix_fights_b_name`, `ix_fights_date`. Foreign keys: `event_fights → events`; `predictions_log → events, event_fights`; `odds_history → event_fights`; `narrative_outcomes → predictions_log`.
+
+**Insert behaviour on `predictions_log`:** also run the §3.6 insert-behaviour gate with the deployed runtime configuration, early, so that any trigger or rule can be reviewed long before a T6 is requested. Include `SELECT * FROM pg_db_role_setting;` and `SELECT rulename, definition FROM pg_rules WHERE schemaname = 'public';`.
 
 **Ready only if:** public access contained (H12-5c); server major version 17; legacy names, types and nullability match the manifest (`latest_features` may be `json` or `jsonb`); no B2 name in use; no unexplained trigger, event trigger, view or publication on the two tables; no invalid index or long transaction; migration role owns both tables; counts equal the baseline; §5.4 passed; gate reviewed.
 
@@ -817,6 +900,28 @@ The default-guard query is the one in §3.6. Inserts and `setval` ran on the dis
 | **Limitation:** `BEFORE INSERT` trigger adding 1000 | **true** | actual id 1043; not caught by this guard |
 
 **Not run:** the guard through a pooler; a rule on `predictions_log`; the production gate; anything on Supabase.
+
+### R5 checks (one disposable 17.12 cluster, synthetic data)
+The gate is the §3.6 query, run as a non-owner runtime role. Inserts ran on disposable databases only, to show what each object would have done.
+
+| Case | `gate_clean` | Observed effect of an insert |
+|---|---|---|
+| A. No user triggers or rules (two foreign-key check triggers listed, not blocking) | true | one row, expected id 43 |
+| B. `BEFORE INSERT` trigger `NEW.id + 1000` (default guard true) | false | id 1043 |
+| C. `ON INSERT DO INSTEAD` rule (default guard true) | false | no `predictions_log` row; one row in another table |
+| D. `ON INSERT DO ALSO` rule | false | expected row plus a side-effect row |
+| E. Trigger function body changed; additional trigger added | false; fingerprint differs | — |
+| F. Rule definition changed | false; fingerprint differs | — |
+| G. Disabled trigger or rule; update/delete objects only | true (disabled trigger listed) | — |
+| G. Replica-only trigger: `origin` mode / runtime role set to `replica` | true / false | — |
+| G. Always-enabled trigger; user constraint trigger | false | — |
+| H. Benign trigger, exercised on a restored copy | false until reviewed | same definitions as source; expected id; only row-count change was `predictions_log` +1 |
+| I. Unsafe trigger present in both of two captures | false; identical fingerprints | — |
+| `predictions_log` absent | no rows returned (stop) | — |
+
+H compared row counts only (not row contents, other sequences or external effects), on the same cluster, and used a direct insert rather than `/predict`. It does not by itself satisfy the §3.6 exception evidence.
+
+**Not run:** the gate through a pooler; partitioned or inherited tables; a C-language trigger; concurrent DDL between check and request; the production gate; anything on Supabase.
 
 ## 12. Open human decisions and unverified prerequisites
 
