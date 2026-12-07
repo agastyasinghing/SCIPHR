@@ -1,88 +1,189 @@
-# FTR-01B2-2P — Production Readiness Plan
+# FTR-01B2-2P — Production Readiness Plan (revision R1)
 
-**Mode:** planning only. Nothing here has been applied to production. Supabase was not contacted and no credentials were read for this document.
-**Base checkpoint:** `ftr-01b2-2-additive-schema` @ `3ad00f3c0fd75aaf35e873d6d21f391b25472266` (independent Codex PASS, as reported by the project owner).
+**Mode:** planning only. Nothing here has been applied to production. Supabase was not contacted and no credentials were read.
+**Base checkpoint:** `ftr-01b2-2-additive-schema` @ `3ad00f3c0fd75aaf35e873d6d21f391b25472266` (B2-2 local migration approved; not reopened here).
+**R1:** addresses the review of `6025b64` (4 P1, 1 P2): §2 effective access, §3 role cutover, §5 service recovery, §6 target-bound gate, §4 consistent baseline, §7 approvals.
 
 **Labels**
 
 | Label | Meaning |
 |---|---|
-| **LIVE** | Reported by the project owner from their own read-only inspection of the live project. Not re-checked here. |
-| **SOURCE** | Read from the repository at the base checkpoint. |
-| **LOCAL** | Observed on disposable local PostgreSQL (B2-2 rehearsals and this task). Not evidence about production. |
+| **LIVE** | Reported by the project owner from their own read-only inspection. Not re-checked here. |
+| **SOURCE** | Read from the repository. |
+| **LOCAL** | Observed on disposable local PostgreSQL with synthetic data. Not evidence about production. |
 | **PROPOSED** | Design only. Needs approval. |
 | **UNVERIFIED** | Unknown. Must be answered before the step that depends on it. |
 
-## 0. Verdict and order of work
+## 0. Verdict, verified facts and phase order
 
-**Production is not ready for the B2 migration.**
+**Production is not ready for the B2 migration, and public access is not contained.**
 
-1. **Security first (§2).** All 7 public tables have RLS disabled and `anon` and `authenticated` can read, insert, update and delete (**LIVE**). This is independent of B2 and more urgent. New B2 columns would inherit the same table grants.
-2. Answer the preflight questions (§3).
-3. Back up and prove the backup restores (§4).
-4. Build and review the production gate; it does not exist yet (§5).
-5. Obtain H12 approval for each write window (§5.3).
+**LIVE:** PostgreSQL 17.6 · 8,231 fights · 2,615 fighters · 9 prediction logs · 0 non-null `fights.method` · the 32 `fighters` and 7 `fights` legacy columns match the manifest · no migration history entries reported · RLS disabled on all 7 public tables · `anon` and `authenticated` hold SELECT, INSERT, UPDATE, DELETE.
 
-### Live facts (LIVE)
-PostgreSQL 17.6 · 8,231 fights · 2,615 fighters · 9 prediction logs · 0 non-null `fights.method` · the 32 `fighters` and 7 `fights` legacy columns match the manifest, none missing or unexpected · no migration history entries reported · RLS disabled on all 7 public tables · `anon` and `authenticated` hold SELECT, INSERT, UPDATE, DELETE.
+Everything else about production in this document is **UNVERIFIED**.
 
-### What was checked locally (LOCAL, PostgreSQL 17.12, synthetic data)
-- Every SQL block in this document executed without error.
-- With stand-in `anon`/`authenticated` roles: S1 removed all their table privileges; the S2 role could read its four tables and insert a prediction, and was refused DELETE, UPDATE and access to `events`.
-- With RLS enabled, B2 `up`, `down`, `up` succeeded as the owner and the §4.2 digests did not change.
-- **Not run:** `pg_dump`/`pg_restore` (§4.3–4.4), anything through a pooler or the Data API, and anything on Supabase. These checks say nothing about production's roles or ownership.
+| Phase | Content | Section |
+|---|---|---|
+| 1 | Read-only production preflight | §2.2, §3.2, §8 |
+| 2 | Data API containment, if appropriate | §2.4 |
+| 3 | Security permission remediation | §2.5, §3 |
+| 4 | Runtime role cutover | §3 |
+| 5 | Security verification | §2.6, §3.6 |
+| 6 | Backup and restore rehearsal | §4, §5 |
+| 7 | Production runner implementation and review | §6 |
+| 8 | Schema migration authorization | §6, §7 |
+| 9 | Post-migration acceptance | §7 |
 
-## 1. Database access and authentication model (SOURCE)
+In path B (§3.4), phase 3 is split: replacement access is staged, then phase 4, then the revoke.
 
-- **No end-user authentication.** v1 excludes user accounts. Every API endpoint is public.
-- **The browser does not use Supabase.** No Supabase client library, URL or key was found in tracked frontend source. The frontend calls the FastAPI backend.
-- **The backend connects directly** with SQLAlchemy and psycopg2 using `DATABASE_URL` (`backend/main.py`, `create_engine(database_url, pool_pre_ping=True)`). It does not use `anon` or `authenticated` unless `DATABASE_URL` names them.
-- **UNVERIFIED:** which database role `DATABASE_URL` uses, whether that role owns the tables or has `BYPASSRLS`, and whether it is a direct, session-pooler or transaction-pooler connection.
+### What was checked locally for R1
+See §11. In short: the SQL and a snapshot-consistent dump/restore were exercised on PostgreSQL 17.12 with synthetic data. **Restore of production is not proven.**
+
+## 1. Application database access (SOURCE)
+
+- No end-user authentication; every API endpoint is public.
+- No Supabase client library, URL or key was found in tracked frontend source. Git history, other repositories and deployed bundles were not searched.
+- The backend connects with SQLAlchemy and psycopg2 using `DATABASE_URL`.
+- **UNVERIFIED:** the deployed role, its ownership, memberships and attributes, and whether the connection is direct, session-pooled or transaction-pooled.
 
 | Caller | `fighters` | `fights` | `odds_history` | `predictions_log` | `events`, `event_fights`, `narrative_outcomes` |
 |---|---|---|---|---|---|
 | API runtime (`main.py`, `intelligence/`, `fighter_profile/`, `src/`) | SELECT | SELECT | SELECT | SELECT, INSERT | none |
 | `scripts/resolve_outcomes.py` | — | — | — | SELECT, UPDATE | none |
 | `scripts/seed_scorecard.py` | — | SELECT | — | SELECT, INSERT | none |
-| `scripts/migrate_csv.py` | DDL (`create_all`), INSERT, UPDATE | DDL, INSERT | DDL | DDL | DDL |
+| `scripts/migrate_csv.py` | DDL, INSERT, UPDATE | DDL, INSERT | DDL | DDL | DDL |
 | `scripts/b2_reconcile.py` | SELECT | SELECT | — | — | — |
 
-Notes:
-- `/events` is served from `backend/events/events.json`, not from the `events` table.
-- `/historical-scorecard` publishes `predictions_log` rows through the API.
-- `/predict` inserts into `predictions_log`; a failed insert is logged and swallowed, so a missing grant would **silently** stop prediction logging.
-- `golden_feature_calculator` runs `SELECT * FROM fighters`, so column-level grants are not an option without a code change.
-- `value_bet.py` mentions `scripts/fetch_odds.py`, which is not in the repository. **UNVERIFIED:** what, if anything, writes `odds_history`.
-- **UNVERIFIED:** consumers outside this repository (notebooks, dashboards, cron jobs, Supabase Edge Functions) and any use of `service_role`.
+**Failures the API hides** — these decide how smoke tests must be written:
+- `/health` runs `SELECT 1` only. It proves a connection, not any table privilege.
+- `intelligence/orchestrator.py` `_safe_compute` turns any module exception into a missing result and a log line. A denied `odds_history` query still gives HTTP 200.
+- `/predict` catches a failed `predictions_log` insert, logs `predictions_log_insert_failed`, and returns HTTP 200.
+- `value_bet` and `sharp_money` query `odds_history` only when the request carries a `fight_id`.
+- `golden_feature_calculator` runs `SELECT * FROM fighters`, so column-level grants would need a code change.
+- `value_bet.py` mentions `scripts/fetch_odds.py`, which is not in the repository. **UNVERIFIED:** what writes `odds_history`.
 
-## 2. RLS and grants remediation (PROPOSED — not applied)
+## 2. Effective public access (PROPOSED)
 
-### 2.1 Risk
-Anyone holding the project URL and the `anon` key could read, change or delete data through Supabase's Data API, if that API exposes `public`. **UNVERIFIED:** whether the Data API is enabled, where the `anon` key has been shared, and whether anything was already altered. Treat data integrity as unproven until the checks in §2.5.
+### 2.1 Why direct table grants are not enough
+Access can also arrive through inherited or `SET ROLE`-able roles, `PUBLIC`, column grants, sequences, views that run with their owner's rights, executable (especially `SECURITY DEFINER`) functions, grants made by a different grantor, and default ACLs of any role that creates objects. Disabled RLS and direct grants (**LIVE**) are the known part; the rest is **UNVERIFIED**.
 
-If the Data API is not needed (nothing in the repository uses it), disabling it or removing `public` from its exposed schemas is a fast containment step in the dashboard. It does not replace the grants fix.
+### 2.2 Inventory (read-only)
+Run in `BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY; … ROLLBACK;` and keep the output: it is also the rollback record for §2.5.
 
-### 2.2 Gate before any change (read-only)
-Run as the exact role in the backend's `DATABASE_URL`, then inspect ownership:
 ```sql
-SELECT current_user, session_user;
-SELECT rolname, rolsuper, rolbypassrls, rolcreaterole FROM pg_roles WHERE rolname = current_user;
-SELECT c.relname, pg_get_userbyid(c.relowner) AS owner, c.relkind, c.relrowsecurity, c.relforcerowsecurity, c.relacl
-FROM pg_class c WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r','p','v','m','S','f') ORDER BY 1;
-SELECT grantee, table_name, privilege_type FROM information_schema.role_table_grants
-WHERE table_schema = 'public' ORDER BY 1, 2, 3;
-SELECT pg_get_userbyid(defaclrole) AS grantor, defaclnamespace::regnamespace, defaclobjtype, defaclacl FROM pg_default_acl;
-SELECT p.proname, p.prosecdef, p.proacl FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace;
-SELECT * FROM pg_policies WHERE schemaname = 'public';
-```
-**Stop** if the backend role neither owns the tables nor has `BYPASSRLS`: step S1 would then break the API, and S2 policies must go in with it.
+-- I1. Roles that anon, authenticated and the API's authenticator can use (inherited or by SET ROLE).
+SELECT p.rolname AS starting_role, r.rolname AS reachable_role, pg_has_role(p.oid, r.oid, 'USAGE') AS inherited,
+       r.rolsuper, r.rolbypassrls, r.rolcreaterole
+FROM pg_roles p JOIN pg_roles r ON pg_has_role(p.oid, r.oid, 'MEMBER')
+WHERE p.rolname IN ('anon', 'authenticated', 'authenticator') ORDER BY 1, 2;
 
-### 2.3 S1 — close public access (smallest change; assumes the backend role owns the tables)
+SELECT pg_get_userbyid(m.roleid) AS granted_role, pg_get_userbyid(m.member) AS member,
+       pg_get_userbyid(m.grantor) AS grantor, m.admin_option, m.inherit_option, m.set_option
+FROM pg_auth_members m ORDER BY 1, 2;
+
+-- I2. Effective schema rights.
+SELECT r.rolname, n.nspname, has_schema_privilege(r.oid, n.oid, 'USAGE') AS usage,
+       has_schema_privilege(r.oid, n.oid, 'CREATE') AS creates
+FROM pg_roles r CROSS JOIN pg_namespace n
+WHERE EXISTS (SELECT 1 FROM pg_roles p WHERE p.rolname IN ('anon', 'authenticated') AND pg_has_role(p.oid, r.oid, 'MEMBER'))
+  AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+  AND has_schema_privilege(r.oid, n.oid, 'USAGE, CREATE') ORDER BY 1, 2;
+
+-- I3. Effective table, view, materialized view, foreign table and column rights, including via PUBLIC.
+SELECT r.rolname, c.oid::regclass AS relation, c.relkind, pg_get_userbyid(c.relowner) AS owner, c.relrowsecurity,
+       c.reloptions, p.priv, has_table_privilege(r.oid, c.oid, p.priv) AS whole_table
+FROM pg_roles r
+CROSS JOIN pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+CROSS JOIN (VALUES ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE'), ('TRUNCATE'), ('REFERENCES'), ('TRIGGER')) AS p(priv)
+WHERE EXISTS (SELECT 1 FROM pg_roles s WHERE s.rolname IN ('anon', 'authenticated') AND pg_has_role(s.oid, r.oid, 'MEMBER'))
+  AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+  AND has_schema_privilege(r.oid, n.oid, 'USAGE')
+  AND (has_table_privilege(r.oid, c.oid, p.priv)
+       OR CASE WHEN p.priv IN ('SELECT', 'INSERT', 'UPDATE', 'REFERENCES')
+               THEN has_any_column_privilege(r.oid, c.oid, p.priv) ELSE false END)
+ORDER BY 1, 2, 7;
+
+-- I4. Effective sequence rights.
+SELECT r.rolname, c.oid::regclass AS sequence
+FROM pg_roles r CROSS JOIN pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE EXISTS (SELECT 1 FROM pg_roles s WHERE s.rolname IN ('anon', 'authenticated') AND pg_has_role(s.oid, r.oid, 'MEMBER'))
+  AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+  AND CASE WHEN c.relkind = 'S' THEN has_sequence_privilege(r.oid, c.oid, 'USAGE, SELECT, UPDATE') ELSE false END
+ORDER BY 1, 2;
+
+-- I5. Executable routines (SECURITY DEFINER first).
+SELECT r.rolname, p.oid::regprocedure AS routine, p.prosecdef AS security_definer,
+       pg_get_userbyid(p.proowner) AS owner, p.proconfig,
+       EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e') AS from_extension
+FROM pg_roles r CROSS JOIN pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+WHERE EXISTS (SELECT 1 FROM pg_roles s WHERE s.rolname IN ('anon', 'authenticated') AND pg_has_role(s.oid, r.oid, 'MEMBER'))
+  AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+  AND has_schema_privilege(r.oid, n.oid, 'USAGE') AND has_function_privilege(r.oid, p.oid, 'EXECUTE')
+ORDER BY 3 DESC, 1, 2;
+
+-- I6. Raw ACL entries with their grantor (a REVOKE by one grantor does not remove another grantor's grant).
+SELECT 'relation' AS kind, c.oid::regclass::text AS object, pg_get_userbyid(a.grantor) AS grantor,
+       CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END AS grantee, a.privilege_type, a.is_grantable
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace, aclexplode(c.relacl) a
+WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+UNION ALL
+SELECT 'column', c.oid::regclass::text || '.' || t.attname, pg_get_userbyid(a.grantor),
+       CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END, a.privilege_type, a.is_grantable
+FROM pg_attribute t JOIN pg_class c ON c.oid = t.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace, aclexplode(t.attacl) a
+WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+UNION ALL
+SELECT 'schema', n.nspname, pg_get_userbyid(a.grantor),
+       CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END, a.privilege_type, a.is_grantable
+FROM pg_namespace n, aclexplode(n.nspacl) a WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+UNION ALL
+SELECT 'routine', p.oid::regprocedure::text, pg_get_userbyid(a.grantor),
+       CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END, a.privilege_type, a.is_grantable
+FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace, aclexplode(p.proacl) a
+WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+ORDER BY 1, 2, 4, 5;
+
+-- I7. Default ACLs: global (schema "-") and per schema, for every creator.
+SELECT pg_get_userbyid(d.defaclrole) AS creator,
+       CASE WHEN d.defaclnamespace = 0 THEN '-' ELSE d.defaclnamespace::regnamespace::text END AS schema,
+       d.defaclobjtype, d.defaclacl
+FROM pg_default_acl d ORDER BY 1, 2, 3;
+
+-- I8. Every role able to create objects, whether or not it has a default ACL entry.
+SELECT r.rolname, n.nspname FROM pg_roles r CROSS JOIN pg_namespace n
+WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' AND has_schema_privilege(r.oid, n.oid, 'CREATE')
+ORDER BY 1, 2;
+
+-- I9. Views and routines to read by hand; policies; publications.
+SELECT schemaname, viewname AS name, definition FROM pg_views WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+UNION ALL SELECT schemaname, matviewname, definition FROM pg_matviews ORDER BY 1, 2;
+SELECT p.oid::regprocedure, p.prosecdef, pg_get_functiondef(p.oid) FROM pg_proc p
+WHERE p.pronamespace = 'public'::regnamespace AND p.prokind IN ('f', 'p') ORDER BY p.oid::regprocedure::text;
+SELECT * FROM pg_policies ORDER BY schemaname, tablename, policyname;
+SELECT pubname, schemaname, tablename FROM pg_publication_tables ORDER BY 1, 2, 3;
+```
+
+Outside SQL (**UNVERIFIED**, check in the dashboard): which schemas the Data API exposes, GraphQL, Realtime, Storage policies, Edge Functions, network restrictions, and who holds the `anon`, `service_role` and database credentials.
+
+### 2.3 Resolution register — containment is not declared without it
+One row per path found by I1–I9 and the dashboard checks:
+
+| Path | Role(s) | Resolution: revoke / remove membership / alter owner or view / **accept with reason** | Approver | Verified by (query, date) |
+|---|---|---|---|---|
+
+**Containment is declared only when every row is resolved and verified.** A `SECURITY DEFINER` routine or an owner-rights view reachable by a public role is an open path until read and decided, even if all table grants are gone. Extension-owned routines may be accepted as a group, with the extension named.
+
+### 2.4 Data API containment (phase 2; separate approval)
+If, and only if, nothing legitimate uses the Data API, disable it (or remove application schemas from its exposed list). **Nothing disables it automatically.**
+Check for external consumers first: API request logs over an agreed period (by key, path, IP, user agent); the owner's list of apps, scripts, notebooks, BI tools, automations and Edge Functions; deployed frontend bundles and Git history for the project URL or keys. **UNVERIFIED:** log retention; a short retention window cannot prove absence of rare consumers.
+Rollback: re-enable. Limits: this does not affect direct database connections, and it does not replace §2.5. **UNVERIFIED:** whether GraphQL, Realtime and Storage are affected.
+
+### 2.5 Revoke (phase 3; run only through path A or B in §3)
+Baseline statement set. It must be **extended from the register** before approval.
 ```sql
 BEGIN;
 SET LOCAL lock_timeout = '5s';
-REVOKE ALL ON TABLE public.fighters, public.fights, public.events, public.event_fights,
-    public.predictions_log, public.odds_history, public.narrative_outcomes FROM anon, authenticated, PUBLIC;
+-- A table-level REVOKE also revokes the matching column privileges of the named roles.
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM anon, authenticated, PUBLIC;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM anon, authenticated, PUBLIC;
 ALTER TABLE public.fighters           ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.fights             ENABLE ROW LEVEL SECURITY;
@@ -91,25 +192,82 @@ ALTER TABLE public.event_fights       ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.predictions_log    ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.odds_history       ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.narrative_outcomes ENABLE ROW LEVEL SECURITY;
--- Replace "postgres" with every role that creates objects in public (see pg_default_acl).
-ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public REVOKE ALL ON TABLES FROM anon, authenticated;
-ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public REVOKE ALL ON SEQUENCES FROM anon, authenticated;
+-- Repeat for EVERY creating role found by I7/I8 ("postgres" is a placeholder).
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public REVOKE ALL ON TABLES FROM anon, authenticated, PUBLIC;
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public REVOKE ALL ON SEQUENCES FROM anon, authenticated, PUBLIC;
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public REVOKE ALL ON FUNCTIONS FROM anon, authenticated;
+-- PUBLIC's built-in EXECUTE on new functions is global; a per-schema REVOKE cannot remove it.
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
 COMMIT;
 ```
-- No policies are created, so RLS denies every non-owner without `BYPASSRLS`.
-- `REVOKE ALL` also removes TRUNCATE, REFERENCES and TRIGGER. RLS does not restrict TRUNCATE, so the revoke is required.
-- `FORCE ROW LEVEL SECURITY` is deliberately not used; it would apply to the owner.
-- Functions and views in `public` are not covered. Review the §2.2 output; a `SECURITY DEFINER` function or an owner-rights view can bypass this.
+Added per register entry, never blanket: `REVOKE role FROM anon|authenticated`; `REVOKE EXECUTE ON FUNCTION … FROM PUBLIC, anon, authenticated`; revokes in other exposed schemas; global default ACL grants shown by I7; view changes (`security_invoker`) or removal; revokes issued as the other grantor.
+`FORCE ROW LEVEL SECURITY` is not used. RLS does not restrict TRUNCATE, so the revokes are required. The global function default affects every future function of that role, in all schemas; confirm that is acceptable.
 
-### 2.4 S2 — least-privilege backend role (follow-up change, with its own approval)
-Create the role without a password in source or chat; set the password out of band.
+### 2.6 Verification (phase 5)
+Re-run I1–I8: no row may remain for a public role unless the register accepts it. Test with the `anon` key against the Data API (if still enabled): reads, writes and RPC calls are refused. Create nothing in production to test default ACLs; test those on the restored copy (§5.4). Review Supabase logs and all 9 prediction logs for unexplained writes; compare data with the pinned source (`b2_reconcile`, read-only, separately approved). Rotate keys if exposure is possible (separately approved).
+
+## 3. Backend role cutover (PROPOSED)
+
+### 3.1 Facts to establish (phase 1)
+1. Read the **deployed** `DATABASE_URL` configuration in the hosting dashboard: role name, host, port, pooler mode. Record no password.
+2. Connect with exactly that configuration and run §3.2.
+3. Confirm no other service or job uses the same role.
+
+**UNVERIFIED:** pooler username format, custom-role login through the pooler, direct-connection reachability from the host.
+
+### 3.2 Checks, run as the deployed role (read-only)
+```sql
+SELECT current_user, session_user, inet_server_port();
+SELECT rolsuper, rolbypassrls, rolinherit, rolcanlogin, rolconfig FROM pg_roles WHERE rolname = current_user;
+SELECT r.rolname FROM pg_roles r WHERE pg_has_role(current_user, r.oid, 'MEMBER') ORDER BY 1;
+
+-- Which required privileges would SURVIVE the revoke (owner, superuser, or a grant to a role other than anon/authenticated/PUBLIC)?
+WITH req(obj, priv) AS (VALUES
+  ('public.fighters', 'SELECT'), ('public.fights', 'SELECT'), ('public.odds_history', 'SELECT'),
+  ('public.predictions_log', 'SELECT'), ('public.predictions_log', 'INSERT'),
+  (pg_get_serial_sequence('public.predictions_log', 'id'), 'USAGE'))
+SELECT req.obj, req.priv,
+  CASE WHEN req.priv = 'USAGE' THEN has_sequence_privilege(req.obj, 'USAGE')
+       ELSE has_table_privilege(req.obj, req.priv) END AS has_now,
+  (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
+  OR pg_has_role(current_user, c.relowner, 'USAGE')
+  OR EXISTS (SELECT 1 FROM aclexplode(c.relacl) a
+             WHERE a.privilege_type = req.priv
+               AND CASE WHEN a.grantee = 0 THEN false
+                        WHEN pg_get_userbyid(a.grantee) IN ('anon', 'authenticated') THEN false
+                        ELSE pg_has_role(current_user, a.grantee, 'USAGE') END) AS survives_revoke
+FROM req JOIN pg_class c ON c.oid = req.obj::regclass ORDER BY 1, 2;
+
+SELECT has_schema_privilege('public', 'USAGE') AS schema_usage;
+
+-- Is the role subject to RLS once it is enabled?
+SELECT c.relname,
+  NOT (r.rolsuper OR r.rolbypassrls OR (pg_has_role(current_user, c.relowner, 'USAGE') AND NOT c.relforcerowsecurity)) AS subject_to_rls
+FROM pg_class c CROSS JOIN pg_roles r
+WHERE r.rolname = current_user AND c.relnamespace = 'public'::regnamespace AND c.relkind = 'r' ORDER BY 1;
+```
+Notes: `BYPASSRLS` skips policies but **not** grants, so a `BYPASSRLS` role can still lose access. `BYPASSRLS` and superuser are not inherited through membership. `public` schema USAGE that arrives only through `PUBLIC` is not touched by §2.5 but must stay.
+
+### 3.3 Path A — the existing role keeps access
+**Entry:** every row `survives_revoke = true`; schema USAGE true; no required table `subject_to_rls = true`; no required privilege depends on membership in `anon`/`authenticated`.
+1. Rehearse §2.5 on a local database reproducing the I1–I8 results; run §3.2 and §3.6 there.
+2. In an approved window, run §2.5 plus register statements in one transaction.
+3. Re-run §3.2 (all still true), then §3.6.
+
+Moving to a least-privilege role later is optional here and uses path B steps 1–3.
+
+### 3.4 Path B — the existing role would lose access
+**Entry:** any condition of path A fails. Preparation is additive and happens **before** the revoke.
+If the only failing condition is `subject_to_rls` (grants survive), an alternative is to stage the same policies for the **existing** role, with no `DATABASE_URL` change; verify them the same way before the revoke. Without a policy such a role gets **zero rows and no error** (**LOCAL**).
+
+1. **Stage the replacement** (own approval). Password set out of band, never in source or chat.
 ```sql
 BEGIN;
 CREATE ROLE sciphr_api LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
 GRANT USAGE ON SCHEMA public TO sciphr_api;
 GRANT SELECT ON public.fighters, public.fights, public.odds_history TO sciphr_api;
 GRANT SELECT, INSERT ON public.predictions_log TO sciphr_api;
-GRANT USAGE ON SEQUENCE public.predictions_log_id_seq TO sciphr_api;
+GRANT USAGE ON SEQUENCE public.predictions_log_id_seq TO sciphr_api;   -- use the name from §3.2
 CREATE POLICY api_read ON public.fighters        FOR SELECT TO sciphr_api USING (true);
 CREATE POLICY api_read ON public.fights          FOR SELECT TO sciphr_api USING (true);
 CREATE POLICY api_read ON public.odds_history    FOR SELECT TO sciphr_api USING (true);
@@ -117,43 +275,257 @@ CREATE POLICY api_read ON public.predictions_log FOR SELECT TO sciphr_api USING 
 CREATE POLICY api_log  ON public.predictions_log FOR INSERT TO sciphr_api WITH CHECK (true);
 COMMIT;
 ```
-Then point the backend's `DATABASE_URL` at `sciphr_api`. Maintenance scripts keep a separate owner credential that is not deployed with the API. Policies use `true` only, so they create no dependency on any column. **UNVERIFIED:** the sequence name, custom-role login through the Supabase pooler, and the pooler username format.
+Policies are inert until RLS is enabled and depend on no column.
 
-### 2.5 Verification and rollback
-After S1 (and again after S2):
-- `has_table_privilege` is false for `anon` and `authenticated` on all 7 tables for SELECT, INSERT, UPDATE, DELETE, TRUNCATE.
-- A Data API request with the `anon` key is refused.
-- `/health`, `/fighters`, `/fighter/{name}`, `/historical-scorecard` succeed, and one `/predict` adds exactly one `predictions_log` row (check the table; the API hides insert failures).
-- Integrity: row counts equal the LIVE facts; run `b2_reconcile` read-only (needs separate approval, since it connects to production) to compare names, dates and winners with the pinned source; review all 9 prediction logs by hand; review Supabase API logs for writes (**UNVERIFIED** retention).
-- Rotate keys if the `anon` or `service_role` key may have been exposed.
+2. **Verify the new role** with its real connection string and pooler mode: §3.2 shows `has_now` and `survives_revoke` true.
+3. **Cut over** (phase 4, own approval): change `DATABASE_URL`, restart, run §3.6. The old credential stays unchanged.
+4. **Revoke** (phase 3, own approval): run §2.5, then §3.6 again. Policies now apply to `sciphr_api`.
 
-Rollback if the application breaks: fix the missing grant or policy, or `ALTER TABLE … DISABLE ROW LEVEL SECURITY` for the affected table only. **Do not restore the `anon`/`authenticated` write grants.**
+Maintenance scripts use a separate owner credential that is not deployed with the API.
 
-## 3. Production preflight
+*Atomic alternative:* if a window with the API stopped is preferred, run step 1 and §2.5 in one transaction, change `DATABASE_URL`, then start. This shortens exposure but tests the new role only after the revoke.
 
-Every query below is read-only and needs explicit approval to run. Run them inside `BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY; … ROLLBACK;` and save the output with a timestamp.
+If public access must be cut before path B is ready, phase 2 (§2.4) is the independent measure.
 
-### 3.1 Server, session and pooler
+### 3.5 Abort and rollback
+| Trigger | Action |
+|---|---|
+| §3.1 role cannot be identified, or §3.2 differs between the dashboard configuration and what was tested | Abort before any write |
+| Any statement fails or hits `lock_timeout` | The transaction rolls back; do not retry without the cause |
+| Path B step 2 fails | Do not cut over; drop the staged policies, grants and role (own approval) |
+| Smoke test fails after cutover, **before** the revoke | Restore the previous `DATABASE_URL`, restart, re-test |
+| Smoke test fails **after** the revoke | The previous role may no longer work: do not assume switching back helps. Fix the missing grant or policy for the runtime role; if needed `DISABLE ROW LEVEL SECURITY` on the affected table only, or grant the missing privilege to the previous role from the §2.2 record, then switch back |
+
+Never restore write access for `anon`, `authenticated` or `PUBLIC`. Keep the old credential until phase 5 passes.
+
+### 3.6 Smoke tests (against the deployed runtime role)
+| # | Test | Passes only if |
+|---|---|---|
+| T1 | Application restart | Logs show `db_connected`, `model_loaded`, `orchestrator_ready`; no permission or RLS error |
+| T2 | Fighter reads | `GET /fighters` returns the expected count (not empty); a known fighter's profile shows stored values |
+| T3 | Fight reads | `GET /fighter/{name}/history` returns known bouts. RLS without a policy returns **zero rows, not an error** |
+| T4 | Odds queries | The exact `value_bet` and `sharp_money` SELECTs on `odds_history` run as the runtime role without error, and the row count equals the owner's count (zero rows is only valid if the table is empty). A `/predict` with a `fight_id` leaves no `value_bet` or `sharp_money` error in the logs |
+| T5 | Historical scorecard | `GET /historical-scorecard` `total` equals the owner's `count(*)` |
+| T6 | **Persisted** prediction insert | One `/predict` adds exactly one row, found by the owner, with a new generated `id`; no `predictions_log_insert_failed` in logs |
+| T7 | Public denial | §2.6 |
+
+`/health` and an HTTP 200 from `/predict` prove none of T2–T6.
+**T6 is a production write and needs its own approval.** The row appears in the public scorecard. Decide beforehand whether it stays; deleting it is another approved write, by the owner (the API role cannot delete).
+
+## 4. Consistent baseline and backup (PROPOSED)
+
+### 4.1 Write freeze (preferred, defined)
+From the baseline until the migration commits or is abandoned:
+- API suspended (or otherwise unable to insert), `migrate_csv.py`, `resolve_outcomes.py`, `seed_scorecard.py` and any odds writer stopped;
+- no manual or dashboard edits; public access already contained (phases 2–5);
+- confirmed with `pg_stat_activity`: no other client transaction writing.
+
+Suspending the API is a configuration change needing approval. `max(id)` is **not** a freeze: a transaction can obtain a lower `id` and commit later, and updates and deletes do not move it.
+
+If the freeze is broken, discard the baseline and dump and start again.
+
+### 4.2 One snapshot for checksums and dump
+Even under a freeze, use one exported snapshot so correspondence does not depend on the freeze. Needs a direct or session connection, not the transaction pooler. The role must own the tables or bypass RLS.
+
+Session A, kept open until the dump finishes:
+```sql
+BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SELECT pg_export_snapshot();
+```
+Then, still in session A:
+```sql
+SET LOCAL row_security = off;          -- errors instead of silently returning filtered rows
+SET LOCAL TimeZone = 'UTC';
+SET LOCAL DateStyle = 'ISO, YMD';
+SET LOCAL extra_float_digits = 1;
+
+SELECT 'fights' AS tbl, count(*), md5(string_agg(md5(ROW(id, r_name, b_name, date, winner, method, weight_class)::text), '' ORDER BY id))
+FROM public.fights;
+
+SELECT 'fighters' AS tbl, count(*),
+       md5(string_agg(md5(ROW(id, name, nickname, weight_class, style, is_active, photo_path, weight_lbs, height_cm,
+           reach_cm, wins, losses, draws, age, slpm, str_acc, str_def, td_avg, td_acc, td_def, sub_avg, aura_score,
+           chaos_contribution, mirage_meter, composite_score, last_computed_at, latest_features, was_red,
+           last_fight_date, last_fight_opp, created_at, updated_at)::text), '' ORDER BY id))
+FROM public.fighters;
+
+SELECT 'events' AS tbl, count(*), md5(string_agg(md5(t::text), '' ORDER BY id)) FROM public.events t
+UNION ALL SELECT 'event_fights', count(*), md5(string_agg(md5(t::text), '' ORDER BY id)) FROM public.event_fights t
+UNION ALL SELECT 'predictions_log', count(*), md5(string_agg(md5(t::text), '' ORDER BY id)) FROM public.predictions_log t
+UNION ALL SELECT 'odds_history', count(*), md5(string_agg(md5(t::text), '' ORDER BY id)) FROM public.odds_history t
+UNION ALL SELECT 'narrative_outcomes', count(*), md5(string_agg(md5(t::text), '' ORDER BY id)) FROM public.narrative_outcomes t;
+
+-- Sequences are not transactional and not covered by the snapshot; the freeze is what makes these stable.
+SELECT schemaname, sequencename, last_value FROM pg_sequences WHERE schemaname = 'public' ORDER BY 2;
+```
+`fights` and `fighters` list legacy columns explicitly, so the query is valid before and after the migration. An empty table gives a NULL digest.
+
+While session A is open, in another terminal, with the snapshot id it returned:
+```bash
+pg_dump --snapshot=<id> --format=custom --schema=public --file=sciphr_public_<UTC>.dump "<connection without password>"
+pg_dumpall --roles-only --no-role-passwords --file=sciphr_roles_<UTC>.sql -d "<connection without password>"
+sha256sum sciphr_public_<UTC>.dump sciphr_roles_<UTC>.sql
+```
+Then `ROLLBACK` session A. Use client tools of major version 17 or later; supply passwords by prompt or protected password file. Do **not** pass `--no-owner` or `--no-privileges` to `pg_dump`. Roles are cluster-wide and not covered by the snapshot. **UNVERIFIED:** whether Supabase permits `pg_dumpall --roles-only`; if not, rebuild roles from the §5.1 captures.
+
+### 4.3 Proof that the dump matches the approved baseline
+The backup manifest records: snapshot id, UTC start and end, project reference, server and client versions, file sizes and SHA-256, §4.2 counts, digests and sequence values, and the §5.1 capture hashes. The manifest is hashed; that hash goes into the approval record.
+Correspondence is **proven** only when the restored copy (§5.3) reproduces every §4.2 count and digest exactly. A matching file hash alone proves only that the file did not change.
+
+## 5. Service recovery (PROPOSED)
+
+A data dump alone does not bring the application back: it omits roles and may omit extensions, cross-schema objects, default ACLs and connection configuration.
+
+### 5.1 Capture with every backup
+| Item | How |
+|---|---|
+| Roles, attributes, memberships | `pg_dumpall --roles-only --no-role-passwords`; I1 |
+| Per-role and per-database settings | `SELECT * FROM pg_db_role_setting;` with role and database names |
+| Owners, table and sequence ACLs | I6; query below |
+| Column ACLs | I6 (`column` rows) |
+| Schema and routine ACLs, default ACLs | I6, I7 |
+| RLS flags and policies | query below; `pg_policies` |
+| Views, routines, triggers | I9; `pg_get_triggerdef` |
+| Extensions | `SELECT extname, extversion, extnamespace::regnamespace FROM pg_extension ORDER BY 1;` |
+| Cross-schema dependencies | query below |
+| Connection configuration | Role name, host, port, pooler mode, TLS mode, environment variable **names**, hosting service. Secrets stay in the secret store; record where, not what |
+| Platform settings | Exposed schemas, Data API state, network restrictions |
+
+```sql
+SELECT n.nspname, c.relname, c.relkind, pg_get_userbyid(c.relowner) AS owner, c.relacl, c.relrowsecurity, c.relforcerowsecurity
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f') ORDER BY 1, 2;
+SELECT s.setrole::regrole, d.datname, s.setconfig FROM pg_db_role_setting s LEFT JOIN pg_database d ON d.oid = s.setdatabase;
+SELECT extname, extversion, extnamespace::regnamespace FROM pg_extension ORDER BY 1;
+-- Objects in public that reference something outside public and pg_catalog (columns, defaults, constraints, policies, views).
+SELECT pg_describe_object(d.classid, d.objid, d.objsubid) AS dependent,
+       pg_describe_object(d.refclassid, d.refobjid, d.refobjsubid) AS needs, ref.schema AS needs_schema
+FROM pg_depend d
+CROSS JOIN LATERAL pg_identify_object(d.classid, d.objid, d.objsubid) AS dep
+CROSS JOIN LATERAL pg_identify_object(d.refclassid, d.refobjid, d.refobjsubid) AS ref
+WHERE ref.schema IS NOT NULL AND ref.schema NOT IN ('public', 'pg_catalog', 'pg_toast', 'information_schema')
+  AND (dep.schema = 'public' OR dep.identity LIKE '%public.%') ORDER BY 1, 2;
+```
+The dependency query will not see references inside function bodies; read those by hand (I9).
+
+### 5.2 Platform backups and recovery point
+**UNVERIFIED:** plan tier, daily backup availability and retention, point-in-time recovery (PITR), who may trigger a restore, restore duration, and whether a restore goes to the same project or a new one.
+Record before phase 8: recovery point of each option and what is lost with it. For this dump, everything written after the snapshot is lost; under the freeze that is nothing until the API resumes. After resumption, every new `predictions_log` row is at risk: export newer rows before any restore. For PITR or daily backups, state the granularity and age actually available. Also state an acceptable downtime.
+
+### 5.3 Restore into an isolated environment
+`--no-owner` is **not** used for the rehearsal: it would make the restoring user own everything, so owner-based access and RLS exemption would no longer resemble production.
+1. New disposable PostgreSQL 17 cluster on loopback, no network access to production.
+2. Create roles first from the roles file, edited only where needed to run locally (record each edit): platform-only attributes, memberships or `GRANTED BY` clauses that do not exist locally. Set throwaway passwords. The built-in `postgres` role will already exist.
+3. Create database `sciphr_rehearsal_prodcopy`; install required extensions in their recorded schemas; create stubs for cross-schema dependencies (§5.1), each listed. In that empty database `DROP SCHEMA public;` so the dump can create it.
+4. `pg_restore --exit-on-error --dbname=sciphr_rehearsal_prodcopy <dump>` as a local superuser. Any ownership or grant error stops the rehearsal.
+5. Re-apply what the dump does not carry: default ACLs, role and database settings, database-level grants, schema ownership and ACL where different.
+6. Run §4.2 (counts, digests, sequences) and the I1–I8 and §5.1 queries; compare with production captures. Explain every difference; an unexplained one fails the rehearsal.
+
+Observed with `pg_dump --schema=public` (**LOCAL**), so check each explicitly:
+- **Global default ACLs are not restored.**
+- **`PUBLIC`'s USAGE on schema `public` was lost** when the restore recreated the schema.
+- An owner-only table ACL stored explicitly on the source came back as `NULL` (the same effective access). Compare normalized entries, not raw `relacl`:
+```sql
+SELECT c.relname, c.relkind, pg_get_userbyid(c.relowner) AS owner, c.relrowsecurity, c.relforcerowsecurity,
+       pg_get_userbyid(a.grantor) AS grantor,
+       CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END AS grantee, a.privilege_type, a.is_grantable
+FROM pg_class c
+CROSS JOIN LATERAL aclexplode(coalesce(c.relacl, acldefault(CASE WHEN c.relkind = 'S' THEN 's'::"char" ELSE 'r'::"char" END, c.relowner))) a
+WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
+ORDER BY 1, 7, 8;
+```
+
+If `--no-owner` is unavoidable (for example a role cannot be created), ownership must be re-applied with explicit `ALTER … OWNER TO` from the capture and re-compared, and the rehearsal records the deviation.
+
+### 5.4 Rehearsal acceptance — all required
+- [ ] Exact baseline counts and digests.
+- [ ] Equivalent security behaviour: same owners, ACLs, column ACLs, policies, memberships as captured.
+- [ ] Backend started with the **actual runtime role name and attributes** against the copy.
+- [ ] Read-only API smoke tests T1–T5 pass.
+- [ ] A `/predict` inserts a row with a generated `id` greater than the restored maximum.
+- [ ] `anon` and `authenticated` are refused for reads, writes, TRUNCATE and sequence use; a role without a policy sees no rows.
+- [ ] A table and a function created by the owner give public roles nothing (default ACL test).
+- [ ] `b2_schema status` → `LEGACY`; `up`, `down`, `up` succeed with unchanged digests; T1–T5 pass after `up`.
+
+The local runner accepts the copy because it is loopback and disposable-named. Do not run `b2_schema_rehearsal` on it (that harness builds synthetic data). Delete the copy and unencrypted dumps afterwards. Store retained dumps encrypted, outside Git, in two places.
+
+### 5.5 Recovering production
+Order of preference: (a) `down` through the gate if only B2 objects are at fault; (b) platform PITR or snapshot restore; (c) restore into a **new** project or database following §5.3, verify §5.4, then repoint the backend and platform settings. Never restore over the live schema in place. Each is a separate H12 approval.
+
+**Status: no restore has been performed from a production dump. Recovery is not proven.**
+
+## 6. Production migration gate (PROPOSED — future work, not implemented)
+
+`scripts/b2_schema.py` refuses Supabase by design (hosted names, non-loopback, non-disposable database names, local nonce proof; **SOURCE**). **Those guards are not to be weakened.** The gate is a separate program under its own ticket and review.
+
+### 6.1 Approval record — the gate refuses unless every field matches
+| Field | Content |
+|---|---|
+| Project | Supabase project reference |
+| Database identity | Database name and OID; cluster `system_identifier` if readable (**UNVERIFIED**). Restored or cloned databases may share these, so they never replace the project reference and endpoint |
+| Role | Exact `current_user` and `session_user` |
+| Endpoint and TLS | Host, port, connection type; `sslmode=verify-full`; CA certificate fingerprint |
+| Code | Migration commit SHA; manifest version; up and down SQL SHA-256; gate program commit |
+| Action and window | `up` or `down`; UTC start and end |
+| Evidence | Backup manifest SHA-256; restore rehearsal report SHA-256 |
+| Baseline | Row counts, legacy digests, sequence values, and a hash of the catalog plus security state (columns, constraints, indexes, dependencies, owners, ACLs, policies) |
+| Authority | Approver, approval time, expiry, one-time identifier |
+
+### 6.2 Behaviour
+- Target only from a dedicated variable (for example `SCIPHR_PRODUCTION_DATABASE_URL`), never `DATABASE_URL` or `backend/.env`. No query-string or connect-argument overrides.
+- Default action is read-only `status`. A write also requires typing the project reference.
+- Before connecting: record, hashes, commit and window checks.
+- One connection, one transaction, direct (preferred) or session mode.
+- **Under the lock** (`fighters`, `fights` exclusive; the other five tables locked against writes), in this order:
+  1. Re-check project, endpoint, TLS, database identity and role on this connection.
+  2. Check expiry against the server clock; the identifier has not been used.
+  3. State is exactly the approved one (`LEGACY` for `up`, `APPLIED` for `down`).
+  4. Catalog and security hash, row counts and legacy digests equal the approved baseline. **Any drift rejects.**
+  5. Execute only the approved, hash-pinned SQL.
+  6. Postconditions: expected state; object fingerprint unchanged; counts and legacy digests unchanged; after `up`, all 28 columns NULL in every row; security state unchanged for existing objects; expiry still valid.
+  7. Commit only if all pass; otherwise roll back.
+- Reuse `load_sql`, `inspect_state` and `object_fingerprint` unchanged.
+- No `--allow-data-loss` in production.
+- Never print connection strings. Write a timestamped record of identities, states and digests.
+- Tested on disposable local PostgreSQL, including every refusal path, then reviewed independently.
+
+**UNVERIFIED:** how TLS can be confirmed through a pooler (server-side `pg_stat_ssl` describes only the last hop), and whether a Supabase non-production project is available for testing the gate.
+
+## 7. Approval sequence (H12)
+
+H12 is "authority to run writes against Supabase (backup first)" (B2-A §12). **This document grants none of it.** Each row needs its own written approval from the project owner; none carries to the next.
+
+| ID | Phase | Approves | Writes or changes? | Evidence needed first |
+|---|---|---|---|---|
+| H12-1 | 1 | Run read-only inventory and role checks | No | This plan reviewed |
+| H12-2 | 2 | Disable the Data API | Config | External-consumer check |
+| H12-3a | 3 | Stage replacement role, grants, policies (path B) | Write | §3.2 results; local rehearsal |
+| H12-3b | 3 | Revoke, enable RLS, default ACLs | Write | Register; path A entry or path B step 3 passed; §2.2 record |
+| H12-4 | 4 | Change `DATABASE_URL`, restart | Config | New role verified |
+| H12-5a | 5 | Prediction smoke-test insert (T6), each occurrence | Write | Decision on keeping the row |
+| H12-5b | 5 | Delete a test row; rotate keys (each separately) | Write / config | Reason |
+| H12-5c | 5 | Declare public access contained | No | Register fully resolved and verified |
+| H12-6a | 6 | Write freeze (suspend API and jobs) | Config | Window |
+| H12-6b | 6 | Take the dump and captures | No (reads production data) | Storage and handling plan |
+| — | 7 | Gate implementation and independent review | Code only | Separate ticket |
+| H12-8 | 8 | Apply `up` once, in the recorded window | Write | §5.4 passed on the dump being referenced; approval record (§6.1) |
+| H12-9 | 9 | Accept result and lift the freeze | Config | Gate record; state `APPLIED`; digests equal; T1–T5; T6 under H12-5a |
+| H12-R | any | `down`, restore, or other recovery | Write | Reason; comment capture (§9); backup |
+
+Window for phases 6–9: freeze → baseline and dump from one snapshot → restore and verify that dump → approve → `up` → accept → unfreeze. If the freeze cannot span the restore rehearsal, rehearse the procedure earlier, then repeat dump and verification inside the window; the gate rejects any drift.
+
+**Backfill (B2-3 onward)** needs new decisions and approvals, including final H1 and H2. **Consumer switching** stays under H13.
+
+## 8. Migration preflight (read-only)
+
 ```sql
 SELECT version(), current_setting('server_version_num'), current_database(), current_user;
-SELECT name, setting FROM pg_settings WHERE name IN ('default_toast_compression','default_transaction_read_only',
-  'lock_timeout','statement_timeout','idle_in_transaction_session_timeout','search_path','shared_preload_libraries',
-  'max_connections','TimeZone','DateStyle','extra_float_digits') ORDER BY 1;
+SELECT name, setting FROM pg_settings WHERE name IN ('default_toast_compression', 'default_transaction_read_only',
+  'lock_timeout', 'statement_timeout', 'idle_in_transaction_session_timeout', 'search_path',
+  'shared_preload_libraries', 'max_connections') ORDER BY 1;
 SELECT pg_is_in_recovery();
 SELECT evtname, evtevent, evtenabled FROM pg_event_trigger ORDER BY 1;
-SELECT pubname, schemaname, tablename FROM pg_publication_tables WHERE schemaname = 'public';
 SELECT slot_name, slot_type, active FROM pg_replication_slots;
-```
-| Connection | Use for migration | Reason |
-|---|---|---|
-| Direct | **Preferred** | One backend for the whole transaction; required for dependable `pg_dump`. |
-| Session pooler | Acceptable | One backend per client session. |
-| Transaction pooler | **Do not use** | The migration is one transaction and would stay on one backend, but the status checks, dumps and session settings around it would not. |
-
-**UNVERIFIED:** which endpoints are available (including IPv4 reachability of the direct one), pooler limits, and platform timeouts that override `statement_timeout`.
-
-### 3.2 Catalog: constraints, indexes, dependencies
-```sql
 SELECT conrelid::regclass AS tbl, conname, contype, pg_get_constraintdef(oid), convalidated
 FROM pg_constraint WHERE connamespace = 'public'::regnamespace ORDER BY 1, 2;
 SELECT tablename, indexname, indexdef FROM pg_indexes WHERE schemaname = 'public' ORDER BY 1, 2;
@@ -161,8 +533,6 @@ SELECT indexrelid::regclass, indisvalid, indisready FROM pg_index
 WHERE indrelid IN ('public.fighters'::regclass, 'public.fights'::regclass);
 SELECT tgrelid::regclass, tgname, tgenabled, pg_get_triggerdef(oid) FROM pg_trigger
 WHERE NOT tgisinternal AND tgrelid IN ('public.fighters'::regclass, 'public.fights'::regclass);
-SELECT schemaname, viewname FROM pg_views WHERE schemaname = 'public'
-UNION ALL SELECT schemaname, matviewname FROM pg_matviews WHERE schemaname = 'public';
 SELECT pg_describe_object(classid, objid, objsubid) AS dependent, refobjid::regclass AS tbl, refobjsubid, deptype
 FROM pg_depend WHERE refclassid = 'pg_class'::regclass
 AND refobjid IN ('public.fighters'::regclass, 'public.fights'::regclass) ORDER BY 2, 3, 1;
@@ -170,145 +540,27 @@ SELECT relname FROM pg_class WHERE relnamespace = 'public'::regnamespace
 AND relname IN ('uq_fights_source_fight_url', 'ix_fighters_source_fighter_url');   -- must return no rows
 SELECT table_name, column_name, data_type, udt_name, is_nullable, column_default, ordinal_position
 FROM information_schema.columns WHERE table_schema = 'public' ORDER BY 1, 7;
-```
-
-Expected from `backend/db/models.py` (**SOURCE**); compare, do not assume:
-
-| Table | Indexes expected | Constraints expected |
-|---|---|---|
-| `fighters` | primary key, unique `ix_fighters_name` | primary key |
-| `fights` | primary key, `uq_fight (r_name, b_name, date)`, `ix_fights_r_name`, `ix_fights_b_name`, `ix_fights_date` | primary key, `uq_fight` |
-
-Foreign keys: `event_fights → events`; `predictions_log → events, event_fights`; `odds_history → event_fights`; `narrative_outcomes → predictions_log`. None references `fighters` or `fights`.
-
-**UNVERIFIED:** all live constraints, indexes, triggers, views and dependencies, and the live type of `latest_features` (the manifest accepts `json` or `jsonb`).
-
-### 3.3 Activity and capacity (immediately before a window)
-```sql
 SELECT pid, usename, application_name, state, xact_start, left(query, 80) FROM pg_stat_activity
 WHERE datname = current_database() AND pid <> pg_backend_pid() ORDER BY xact_start NULLS LAST;
 SELECT l.pid, l.relation::regclass, l.mode, l.granted FROM pg_locks l
 WHERE l.relation IN ('public.fighters'::regclass, 'public.fights'::regclass);
-SELECT relname, pg_size_pretty(pg_total_relation_size(oid)) FROM pg_class
-WHERE relnamespace = 'public'::regnamespace AND relkind = 'r';
 ```
 
-### 3.4 Readiness criteria — all must be true
-- [ ] §2 remediation applied and verified.
-- [ ] Server is still major version 17; the minor version is recorded.
-- [ ] Legacy columns, types and nullability match the manifest (**LIVE** reports names match; types and nullability are to be recorded).
-- [ ] No object already uses a B2 column or index name.
-- [ ] No unexplained trigger, event trigger, view or publication touches the two tables.
-- [ ] No invalid index; no long-running transaction on either table.
-- [ ] The migration role owns both tables.
-- [ ] Row counts match the LIVE facts, or the difference is explained.
-- [ ] Backup restored and rehearsed (§4).
-- [ ] Production gate built and reviewed (§5); H12 recorded.
-
-Migration facts (**SOURCE** and **LOCAL**): 28 nullable columns without defaults (15 on `fights`, 13 on `fighters`), 2 indexes, one transaction, `ACCESS EXCLUSIVE` lock with `lock_timeout 5s`; manifest `b2-additive-1`, SHA-256 up `a638e481…46eb16`, down `bf0db74e…eef45`. Reads of both tables block while the lock is held; schedule a quiet window. **UNVERIFIED:** duration on production.
-
-## 4. Backup and restore (PROPOSED)
-
-### 4.1 Freeze
-Pause `migrate_csv.py`, `resolve_outcomes.py`, `seed_scorecard.py` and any odds writer. `/predict` can still insert into `predictions_log`; either stop the API for the window or compare that table only up to the baseline maximum `id`.
-
-### 4.2 Baseline checksums
-Run in one read-only repeatable-read transaction. The `SET LOCAL` lines make text output comparable between servers.
-```sql
-BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
-SET LOCAL TimeZone = 'UTC';
-SET LOCAL DateStyle = 'ISO, YMD';
-SET LOCAL extra_float_digits = 1;
-
-SELECT 'fights' AS tbl, count(*), max(id),
-       md5(string_agg(md5(ROW(id, r_name, b_name, date, winner, method, weight_class)::text), '' ORDER BY id))
-FROM public.fights;
-
-SELECT 'fighters' AS tbl, count(*), max(id),
-       md5(string_agg(md5(ROW(id, name, nickname, weight_class, style, is_active, photo_path, weight_lbs, height_cm,
-           reach_cm, wins, losses, draws, age, slpm, str_acc, str_def, td_avg, td_acc, td_def, sub_avg, aura_score,
-           chaos_contribution, mirage_meter, composite_score, last_computed_at, latest_features, was_red,
-           last_fight_date, last_fight_opp, created_at, updated_at)::text), '' ORDER BY id))
-FROM public.fighters;
-
-SELECT 'events' AS tbl, count(*), max(id), md5(string_agg(md5(t::text), '' ORDER BY id)) FROM public.events t
-UNION ALL SELECT 'event_fights', count(*), max(id), md5(string_agg(md5(t::text), '' ORDER BY id)) FROM public.event_fights t
-UNION ALL SELECT 'predictions_log', count(*), max(id), md5(string_agg(md5(t::text), '' ORDER BY id)) FROM public.predictions_log t
-UNION ALL SELECT 'odds_history', count(*), max(id), md5(string_agg(md5(t::text), '' ORDER BY id)) FROM public.odds_history t
-UNION ALL SELECT 'narrative_outcomes', count(*), max(id), md5(string_agg(md5(t::text), '' ORDER BY id)) FROM public.narrative_outcomes t;
-ROLLBACK;
-```
-`fights` and `fighters` list the legacy columns explicitly, so the same query is valid before and after the migration. An empty table yields a NULL digest; that is expected, not a failure.
-
-### 4.3 Dump
-- Use a `pg_dump` of major version 17 or later, over the direct (or session) connection.
-- Supply the password through an interactive prompt or a protected password file, never on the command line.
-```bash
-pg_dump --format=custom --schema=public --file=sciphr_public_<UTC>.dump "<connection without password>"
-pg_dump --schema-only --schema=public --file=sciphr_schema_<UTC>.sql "<connection without password>"
-sha256sum sciphr_public_<UTC>.dump sciphr_schema_<UTC>.sql
-```
-- Store outside Git, encrypted, in two places. Record size, SHA-256, `pg_dump` version, server version, time and the §4.2 results in a backup manifest.
-- Also confirm the platform's own backups exist and note their retention. **UNVERIFIED:** plan tier, automatic backups, point-in-time recovery.
-- Roles and platform schemas are not in a `public`-only dump. Record the §2.2 grants output with the backup.
-
-### 4.4 Prove the restore (required before any write)
-1. Start a disposable local PostgreSQL 17 on loopback.
-2. Create `sciphr_rehearsal_prodcopy`; create empty `anon`, `authenticated` and any other roles the dump names.
-3. `pg_restore --exit-on-error --no-owner --dbname=sciphr_rehearsal_prodcopy <dump>`. The dump's `public` schema may collide with the existing one; resolve that in the disposable database only and record how.
-4. Run §4.2. Every count and digest must equal the production baseline.
-5. With `SCIPHR_TEST_DATABASE_URL` pointing at the restored copy, run `python -m scripts.b2_schema status`, `up`, `down`, `up`. `status` must report `LEGACY` first. The legacy digests must be unchanged after every step.
-6. Compare B1 endpoint responses before and after `up`.
-7. Delete the restored database and any unencrypted dump copy.
-
-Do not run the rehearsal harness (`b2_schema_rehearsal`) on the copy: it builds its own synthetic database.
-
-### 4.5 Restoring production
-Preferred order: (a) `down` through the production gate if only the B2 objects are at fault; (b) platform point-in-time or snapshot restore; (c) restore the dump into a **new** project or database, verify §4.2, then repoint the backend. Do not restore over the live schema in place. Writes made after the backup are lost by (b) and (c); export newer `predictions_log` rows first.
-
-## 5. Production migration gate (PROPOSED — not implemented)
-
-### 5.1 Why a new mechanism is required (SOURCE)
-`scripts/b2_schema.py` refuses Supabase by design: hosted hostnames, non-loopback hosts, database names other than `sciphr_test_*`/`sciphr_rehearsal_*`, and any server that cannot read a local nonce file. **Do not relax these guards.** The gate is a separate program, written and reviewed under its own ticket.
-
-### 5.2 Requirements
-- Reads its target only from a dedicated variable (for example `SCIPHR_PRODUCTION_DATABASE_URL`); never from `DATABASE_URL` or `backend/.env`.
-- Default action is read-only `status`. A write needs an explicit action plus a typed confirmation of the project reference.
-- Requires an approval record naming: commit SHA, manifest version and SQL hashes, action (`up` or `down`), backup manifest SHA-256, restore-rehearsal result, approver, and an expiry time. Refuses on any mismatch.
-- Keeps the R2 connection rules: no connect overrides, verification and mutation on the same connection, TLS with certificate verification (`sslmode=verify-full`).
-- Reuses `load_sql`, `inspect_state` and `object_fingerprint` unchanged.
-- Inside the same transaction, under the exclusive lock: compute the §4.2 legacy digests, run the SQL, recompute them, and commit only if they match and the state is as expected.
-- No `--allow-data-loss` path in production. Dropping populated B2 columns needs a separate approval and tool change.
-- Never prints connection strings. Writes a timestamped log of states and digests.
-- Tested on disposable local PostgreSQL, including every refusal path, and reviewed independently.
-
-### 5.3 H12 approval steps
-H12 is "authority to run writes against Supabase (backup first)" (B2-A §12). It is **not** granted by this document. Each step needs its own written approval from the project owner; approval of one does not carry to the next.
-
-| Step | Approval to record | Evidence required first |
+| Connection | Migration | Reason |
 |---|---|---|
-| H12-0 | Run read-only preflight queries | This plan reviewed |
-| H12-1 | Apply S1 security changes | §2.2 output; backup of grants and data |
-| H12-2 | Create `sciphr_api` and switch the backend | S1 verified |
-| H12-3 | Take the pre-migration dump | Freeze plan |
-| H12-4 | Apply `up` once, in a named window | Restore rehearsal passed; gate reviewed; readiness list complete |
-| H12-5 | Accept the result | Digests equal; state `APPLIED`; endpoint checks |
-| H12-R | Run `down` (only if needed) | Reason; comment capture (§6); backup |
+| Direct | Preferred | One backend; works with `pg_dump` and exported snapshots |
+| Session pooler | Acceptable | One backend per client session |
+| Transaction pooler | Not for migration or backup | Session settings and held snapshots are not dependable |
 
-Backfill (B2-3 onward) is **outside** all of the above and needs new approval, including final H1 and H2 decisions. Consumer switching stays under H13.
+Expected from `models.py` (**SOURCE**): `fighters` — primary key, unique index `ix_fighters_name`; `fights` — primary key, `uq_fight (r_name, b_name, date)`, `ix_fights_r_name`, `ix_fights_b_name`, `ix_fights_date`. Foreign keys: `event_fights → events`; `predictions_log → events, event_fights`; `odds_history → event_fights`; `narrative_outcomes → predictions_log`.
 
-### 5.4 Window procedure (outline)
-Freeze → §3 preflight → §4.2 baseline → dump and verify hash → gate `status` (expect `LEGACY`) → H12-4 → gate `up` → gate `status` (expect `APPLIED`) → §4.2 again → endpoint checks including one logged `/predict` → unfreeze → record.
-Abort on any refusal, lock timeout or mismatch. The transaction rolls back by itself; do not retry without finding the cause.
+**Ready only if:** public access contained (H12-5c); server major version 17; legacy names, types and nullability match the manifest (`latest_features` may be `json` or `jsonb`); no B2 name in use; no unexplained trigger, event trigger, view or publication on the two tables; no invalid index or long transaction; migration role owns both tables; counts equal the baseline; §5.4 passed; gate reviewed.
 
-`backend/db/models.py` does not map the new columns, so the application needs no deployment with this migration.
+**Migration facts (SOURCE, LOCAL):** 28 nullable columns without defaults (15 `fights`, 13 `fighters`), 2 indexes, one transaction, `ACCESS EXCLUSIVE` lock, `lock_timeout 5s`; manifest `b2-additive-1`, SHA-256 up `a638e481…46eb16`, down `bf0db74e…eef45`. `models.py` does not map the new columns, so no application deployment is required. **UNVERIFIED:** duration on production.
 
-## 6. P3 (nonblocking): comment loss on rollback
+## 9. P3 (nonblocking): comment loss on rollback
 
-- **Limitation:** comments on B2 columns or B2 indexes that someone edits or adds after `up` are not compared by `inspect_state`, `object_fingerprint` or the rehearsal snapshot. `down` drops the column or index and the comment with it, while every check reports success.
-- **Basis:** **SOURCE** (none of those queries reads `pg_description`) and **LOCAL**: after editing the comment on `fighters.sex` on 17.12, the state stayed `APPLIED` and `down` succeeded.
-- **Impact:** documentation text only; no row data, constraint or access change. The migration's own `B2 additive:` comments are meant to disappear.
-- **Handling for now:** before any `down`, save the output below with the backup and compare it with the text in the forward SQL.
+Comments on B2 columns or indexes edited or added after `up` are not compared by `inspect_state`, `object_fingerprint` or the rehearsal snapshot; `down` deletes them while every check reports success. **LOCAL:** after editing the comment on `fighters.sex` on 17.12 the state stayed `APPLIED` and `down` succeeded. Impact: documentation text only. Before any `down`, save:
 ```sql
 SELECT 'column' AS kind, a.attrelid::regclass::text || '.' || a.attname AS object, col_description(a.attrelid, a.attnum) AS comment
 FROM pg_attribute a WHERE a.attrelid IN ('public.fighters'::regclass, 'public.fights'::regclass)
@@ -320,36 +572,54 @@ AND obj_description(c.oid, 'pg_class') IS NOT NULL
 ORDER BY 1, 2;
 ```
 
-## 7. PostgreSQL 17.6 (live) compared with 17.12 (tested)
+## 10. PostgreSQL 17.6 (live) and 17.12 (tested)
 
-**No difference between 17.6 and 17.12 has been verified, and no equivalence has either.** B2-2 ran on 17.12 (EDB Windows build) and 16.2, never on 17.6. Release notes for the intervening minor versions were not reviewed for this document.
+**Neither a difference nor equivalence has been verified.** B2-2 ran on 17.12 (EDB Windows) and 16.2, never on 17.6. Intervening release notes were not reviewed.
 
-| Behaviour the runner depends on | Observed on 17.12 (**LOCAL**) | On live 17.6 | If it differs |
+| Runner depends on | 17.12 (LOCAL) | 17.6 | If different |
 |---|---|---|---|
-| `attoptions` | every column holds `{pg_attver=<digits>}` | **UNVERIFIED** whether present at all | Absent is accepted. Any other form is refused. |
-| Unset `attstattarget` | `NULL` | **UNVERIFIED** | Refused (`:statistics`) |
-| `attstorage` / `attcompression` | type default / empty | **UNVERIFIED** | Refused |
-| `pg_depend` rows and `pg_describe_object` text for the 2 indexes | `index <name>`, `deptype a` | **UNVERIFIED** | Post-check refuses |
-| `pg_indexes.indexdef` text | equals the manifest | **UNVERIFIED** | Refused (`INDEX_CONFLICT`) |
-| Platform | Windows, no preloaded libraries, no event triggers created by the tests | Supabase-managed build; extensions, event triggers and default privileges **UNVERIFIED** | Review §3.1 output |
+| `attoptions` | every column `{pg_attver=<digits>}` | UNVERIFIED | Absent is accepted; other forms refused |
+| Unset `attstattarget` | `NULL` | UNVERIFIED | Refused |
+| `attstorage`, `attcompression` | type default, empty | UNVERIFIED | Refused |
+| Dependency rows and text for the 2 indexes | `index <name>`, `deptype a` | UNVERIFIED | Post-check refuses |
+| `pg_indexes.indexdef` | equals manifest | UNVERIFIED | Refused |
+| Platform | Windows, no preload libraries | Supabase-managed; extensions, event triggers, default ACLs UNVERIFIED | Review §8 |
 
-A refusal inside `up` rolls the transaction back, so these differences are expected to block the migration rather than damage data. That is a design expectation, not a test result.
-
-Check after §3.1, with no writes:
+A refusal inside `up` rolls back, so differences are expected to block rather than damage; that is a design expectation, not a test.
 ```sql
 SELECT a.attrelid::regclass, a.attname, a.attoptions, a.attstattarget, a.attstorage, t.typstorage, a.attcompression
 FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
 WHERE a.attrelid IN ('public.fighters'::regclass, 'public.fights'::regclass) AND a.attnum > 0 AND NOT a.attisdropped
 ORDER BY 1, a.attnum;
 ```
-Existing legacy columns show how this server writes these fields. **Recommended before H12-4:** run the migration suite and rehearsal on a disposable 17.6 server, or on a separately authorized non-production Supabase project, which would also cover platform behaviour.
+**Recommended before H12-8:** run the migration suite and rehearsal on 17.6, or on a separately authorized non-production Supabase project.
 
-## 8. Open questions
+## 11. Local checks performed (LOCAL)
+PostgreSQL 17.12 (EDB Windows), two disposable loopback clusters, synthetic data with stand-in roles.
 
-1. Which role and endpoint does the production `DATABASE_URL` use?
-2. Is the Data API needed at all? Has the `anon` or `service_role` key been shared?
-3. What backups does the Supabase plan provide?
-4. Is there any database consumer outside this repository?
-5. What writes `odds_history`?
-6. Is a short API outage acceptable for the migration window?
-7. Final H1 and H2 decisions (needed before any backfill, not before the schema change).
+| Check | Result |
+|---|---|
+| Read-only SQL blocks | executed without error |
+| Inventory | showed an inherited role, a `SECURITY DEFINER` function and an owner-rights view |
+| Role check | owner and directly granted role: privileges survive; `BYPASSRLS` role relying on `PUBLIC`: has access now, would not survive, and was refused after the revoke |
+| Directly granted non-owner after enabling RLS | no error, **zero rows** |
+| Baseline revoke only (§2.5) | removed `anon`'s direct grants; access through an inherited role (table and column) and the `SECURITY DEFINER` function **remained** |
+| Default ACL change | a function created afterwards was not executable by `anon` |
+| Exported snapshot + `pg_dump --snapshot`, with a write during the backup | restored counts, digests and sequences equal the snapshot baseline; the source had moved on |
+| Restore without `--no-owner`, roles from `pg_dumpall --roles-only` | only error: `role "postgres" already exists`; normalized owners, ACLs, RLS flags, column ACLs, policies and memberships equal; gaps listed in §5.3 |
+| Restored copy | the API role inserted with a fresh id; `b2_schema` reported `LEGACY` and applied `up` |
+
+**Not run:** anything on Supabase or through a pooler or the Data API; a dump of production; backend start-up or API smoke tests against a restored copy; PITR or platform backups; the production gate (it does not exist). **Production recovery is not proven.**
+
+## 12. Open human decisions and unverified prerequisites
+
+1. Which role and endpoint does the deployed `DATABASE_URL` use (decides path A or B)?
+2. Is the Data API needed? Who consumes it? Have `anon`, `service_role` or database credentials been shared?
+3. Which register entries, if any, may be accepted rather than removed?
+4. Is changing the global function default for the creating roles acceptable?
+5. Is an API outage acceptable for cutover and for the freeze window?
+6. Keep or delete smoke-test prediction rows?
+7. What platform backup and PITR exist, and what data loss and downtime are acceptable?
+8. Does anything outside this repository use the database, including an `odds_history` writer?
+9. Who approves each H12 step?
+10. Final H1 and H2 (before any backfill, not before the schema change).
