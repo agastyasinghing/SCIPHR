@@ -51,30 +51,37 @@ def _guard_name(name: str) -> str:
     return name
 
 
-def _verify_admin(admin, name: str, environ: Optional[Dict[str, str]]) -> None:
-    """Runs BEFORE any CREATE/DROP: URL gate on the engine actually passed in, the
-    effective server identity and the locality proof on the maintenance connection."""
-    env = dict(os.environ) if environ is None else environ
+def _preflight(admin, name: str, env: Dict[str, str]):
+    """Everything that can be refused without connecting: the engine actually passed in
+    (URL and connect path) and the name of the database about to be created/dropped."""
     _guard_name(name)
-    b2s.validate_admin_url(admin.url.render_as_string(hide_password=False), env)
-    # the database about to be created/dropped must not be a protected one either
-    b2s.validate_target_url(admin.url.set(database=name).render_as_string(hide_password=False), env)
-    with admin.connect() as c:
-        b2s.verify_effective_server(c, require_disposable_db=False)
+    url = b2s.guard_admin_engine(admin, env)
+    b2s.validate_target_url(url.set(database=name).render_as_string(hide_password=False), env)
+    return url
+
+
+def _verify_admin(conn, url, name: str, env: Dict[str, str]) -> None:
+    """Authorises CREATE/DROP on THIS connection only; the caller must mutate on it."""
+    ident = b2s.verify_bound_connection(conn, url, env, require_disposable_db=False)
+    b2s.refuse_if_protected(ident["server_port"] or url.port or 5432, name, env)
 
 
 def create_disposable_db(admin, admin_url, prefix: str = "sciphr_rehearsal",
                          environ: Optional[Dict[str, str]] = None) -> Any:
+    env = dict(os.environ) if environ is None else environ
     name = _guard_name(f"{prefix}_{secrets.token_hex(4)}")
-    _verify_admin(admin, name, environ)                              # nothing is created before this passes
-    with admin.connect() as c:
+    url = _preflight(admin, name, env)
+    with admin.connect() as c:                       # ONE connection: verify, then create
+        _verify_admin(c, url, name, env)
         c.execute(text(f'CREATE DATABASE "{name}"'))
     return name, admin.url.set(database=name)
 
 
 def drop_disposable_db(admin, name: str, environ: Optional[Dict[str, str]] = None) -> None:
-    _verify_admin(admin, name, environ)                              # nothing is dropped before this passes
-    with admin.connect() as c:
+    env = dict(os.environ) if environ is None else environ
+    url = _preflight(admin, name, env)
+    with admin.connect() as c:                       # ONE connection: verify, then terminate and drop
+        _verify_admin(c, url, name, env)
         c.execute(text("SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
                        "WHERE datname = :n AND pid <> pg_backend_pid()"), {"n": name})
         c.execute(text(f'DROP DATABASE IF EXISTS "{name}"'))
@@ -84,8 +91,11 @@ def drop_disposable_db(admin, name: str, environ: Optional[Dict[str, str]] = Non
 # Legacy schema + synthetic fixtures                                          #
 # --------------------------------------------------------------------------- #
 
-def build_legacy_schema(engine) -> None:
-    Base.metadata.create_all(engine)         # reproduces how production was built; NOT the migration
+def build_legacy_schema(engine, environ: Optional[Dict[str, str]] = None) -> None:
+    url = b2s.guard_engine(engine, environ)
+    with engine.begin() as c:
+        b2s.verify_bound_connection(c, url, environ)
+        Base.metadata.create_all(c)          # reproduces how production was built; NOT the migration
 
 
 FEATURES = {"r_fighter_SlpM": 4.25, "r_knockdowns": 0.0, "r_ctrl_time_sec": 121.0, "nested": [1, 2, 3]}
@@ -101,8 +111,10 @@ def _fighter(name, **kw):
     return Fighter(**base)
 
 
-def seed_synthetic(engine) -> Dict[str, int]:
-    with Session(engine) as s:
+def seed_synthetic(engine, environ: Optional[Dict[str, str]] = None) -> Dict[str, int]:
+    url = b2s.guard_engine(engine, environ)
+    with engine.begin() as conn, Session(bind=conn) as s:
+        b2s.verify_bound_connection(conn, url, environ)      # the seed is written on this connection
         s.add_all([
             _fighter("Alpha One"), _fighter("Bravo Two", weight_class="Welterweight"),
             _fighter("Bruno Silva", weight_class="Flyweight", wins=14, losses=5, draws=2),
@@ -221,11 +233,13 @@ def diff_snapshots(before: Dict[str, Any], after: Dict[str, Any]) -> Dict[str, A
 # Behavioural checks on the migrated schema (always rolled back)              #
 # --------------------------------------------------------------------------- #
 
-def behaviour_checks(engine) -> Dict[str, bool]:
+def behaviour_checks(engine, environ: Optional[Dict[str, str]] = None) -> Dict[str, bool]:
     res: Dict[str, bool] = {}
+    url = b2s.guard_engine(engine, environ)
     with engine.connect() as conn:
         tx = conn.begin()
         try:
+            b2s.verify_bound_connection(conn, url, environ)
             conn.execute(text("UPDATE fights SET source_fight_url = NULL"))
             res["null_urls_accepted_many_rows"] = True          # all rows NULL = many NULLs under UNIQUE
             conn.execute(text("UPDATE fights SET source_fight_url = 'http://ufcstats.com/fight-details/aaaaaaaaaaaaaaaa' WHERE id = (SELECT min(id) FROM fights)"))
@@ -272,8 +286,8 @@ def run_rehearsal(environ: Optional[Dict[str, str]] = None, keep: bool = False) 
         engine = create_engine(url)
         m = b2s.load_manifest()
         new_by_table = {t: [c["name"] for c in cols] for t, cols in m["new_columns"].items()}
-        build_legacy_schema(engine)                                                   # A
-        counts = seed_synthetic(engine)                                               # B
+        build_legacy_schema(engine, environ)                                          # A
+        counts = seed_synthetic(engine, environ)                                      # B
         with engine.connect() as c:                                                   # C
             ident = b2s.verify_connected_target(c)
             snap0 = snapshot(c)
@@ -309,7 +323,7 @@ def run_rehearsal(environ: Optional[Dict[str, str]] = None, keep: bool = False) 
             "untouched_tables_identical": all(snap0[t] == snap1[t] for t in m["protected_untouched_tables"]),
             "b2_dependents_are_exactly_the_manifest_indexes": rep["steps"]["D_forward_state"]["owned_dependents"] == sorted(
                 f"{i['table']}.{i['columns'][0]}->index {i['name']}" for i in m["new_indexes"]),
-            "behaviour": behaviour_checks(engine),
+            "behaviour": behaviour_checks(engine, environ),
         }
         rep["steps"]["G_rollback"] = b2s.apply_rollback(engine, environ=environ)      # G
         with engine.connect() as c:                                                   # H

@@ -218,12 +218,13 @@ def test_different_port_or_database_is_not_the_protected_target():
 def test_mutation_entry_points_apply_the_guards_themselves():
     import inspect
     assert "guard_engine(engine, environ)" in inspect.getsource(b2s._run)
-    assert "verify_effective_server(conn)" in inspect.getsource(b2s._run)
+    assert "verify_bound_connection(conn, url, environ)" in inspect.getsource(b2s._run)
     assert "guard_engine" in inspect.getsource(b2s.status)
     from scripts import b2_schema_rehearsal as rh
     for fn in (rh.create_disposable_db, rh.drop_disposable_db):
-        assert "_verify_admin(" in inspect.getsource(fn)
-    assert "verify_effective_server" in inspect.getsource(rh._verify_admin)
+        src = inspect.getsource(fn)
+        assert src.count("admin.connect()") == 1 and "_verify_admin(c, " in src     # verify and mutate on one
+    assert "verify_bound_connection" in inspect.getsource(rh._verify_admin)
 
 
 def test_apply_forward_with_hostile_engine_is_refused_without_connecting():
@@ -234,3 +235,18 @@ def test_apply_forward_with_hostile_engine_is_refused_without_connecting():
             b2s.apply_forward(create_engine(url), environ={})
         with pytest.raises(b2s.TargetRefused):
             b2s.apply_rollback(create_engine(url), allow_data_loss=True, environ={})
+
+
+# ------------------------- R2: PostgreSQL 17 column options ------------------ #
+
+@pytest.mark.parametrize("options,version,unowned", [
+    (None, 160002, False), (None, 170012, False),
+    (["pg_attver=27305544"], 170012, False),
+    (["pg_attver=27305544"], 160002, True), (["pg_attver=27305544"], 180000, True),      # only verified on 17
+    (["pg_attver=1", "n_distinct=5"], 170012, True), (["n_distinct=5", "pg_attver=1"], 170012, True),
+    (["n_distinct=5"], 170012, True), (["pg_other=1"], 170012, True), (["pg_attver=1", "pg_attver=2"], 170012, True),
+    (["pg_attver="], 170012, True), (["pg_attver=abc"], 170012, True), (["pg_attver=-1"], 170012, True),
+    (["pg_attver=1 "], 170012, True), (["xpg_attver=1"], 170012, True), ([], 170012, True),
+])
+def test_only_the_internal_pg17_attver_option_is_tolerated(options, version, unowned):
+    assert b2s.has_unowned_options(options, version) is unowned

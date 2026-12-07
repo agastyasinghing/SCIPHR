@@ -183,3 +183,40 @@ Codex's independent verdict on `20d38b1` was BLOCKED on two P1 findings; the sch
 - Only the two protected variables are compared; a protected target defined elsewhere (e.g. only in `backend/.env`, which the runner deliberately never reads) is covered by the locality proof but not by identity comparison.
 - Only PostgreSQL 16.2 exercised. The production apply gate, backup procedure, Supabase schema comparison and H12 sign-off remain open (§8–9).
 - **Supabase and production were never contacted.** All connections were to a throw-away PostgreSQL on 127.0.0.1 with a scratchpad data directory; `DATABASE_URL`/`backend/.env` were not read; the production hash pins, `models.py`, predictor, calculator, `backend/intelligence/*`, B1 endpoints and `requirements-prod.txt` are untouched.
+
+---
+
+## 11. R2 — connection binding and PostgreSQL 17 compatibility (FTR-01B2-2-R2)
+
+Both P1 findings are fixed and verified on real PostgreSQL **17.12 and 16.2**. Schema SQL, manifest and hash pins are unchanged. Everything below is OBSERVED on disposable local servers unless stated.
+
+### 11.1 P1-A — verified connection and mutation connection
+**Reproduced first (16.2):** an alternating `NullPool` engine verified on 127.0.0.1 and ran `CREATE DATABASE` on 127.0.0.2. An engine with `connect_args={"dbname": <protected>}` was accepted by `status`, and also by `apply_forward` and `apply_rollback`, which both committed on the protected stand-in database (wider than the review finding).
+**Corrected behaviour:**
+1. `verify_connect_path`: an Engine whose connect path is overridden (`connect_args`, `creator`, custom pool creator, `do_connect` hook) is refused before it connects. It reads SQLAlchemy 2.0 internals and fails closed if their layout changes.
+2. `verify_bound_connection`: on the live connection, libpq `dbname`/`host`/`port`/`hostaddr`/`options` and `current_database()` must match the validated URL; server address and nonce proof as before; the effective (port, database) is compared with `DATABASE_URL` and `SCIPHR_PROTECTED_DATABASE_URL`.
+3. `create_disposable_db` / `drop_disposable_db` use ONE connection for verification and mutation. `_run` and `status` bind their own connection. The harness's schema build, seed and behaviour checks do the same.
+
+### 11.2 P1-B — PostgreSQL 17 `attoptions`
+**Server used:** EDB `postgresql-17.12-3-windows-x64-binaries.zip`, SHA-256 `6ae2465747d38647b156ad2465b16a3e463e88e4b22bd8e154333144c7b04ef4` (matches the publisher's `.sha256` file); `PostgreSQL 17.12, msvc-19.44`, no preloaded libraries.
+**Reproduced:** 43 of the 91 PostgreSQL tests failed before the change. Every column, legacy and B2, carried `attoptions = {pg_attver=<digits>}`.
+**Catalog behaviour:** the [PostgreSQL 17 documentation](https://www.postgresql.org/docs/17/catalog-pg-attribute.html) says internal `pg_` options cannot be set via DDL and `pg_attver` is the only one. On 17.12, `ALTER COLUMN ... SET (pg_attver=...)` and `RESET (pg_attver)` are accepted **without error** but leave the stored value unchanged; `SET (pg_other=1)` is rejected; user options (`n_distinct`, `n_distinct_inherited`) are stored beside `pg_attver`.
+**Corrected behaviour (`has_unowned_options`):** tolerated only when the server is major version 17 AND `attoptions` is exactly one element matching `pg_attver=[0-9]+`. Any other value, any additional element, or the same entry on another major version is refused. All other ownership checks are unchanged. PostgreSQL 18+ is unverified and stays strict.
+
+### 11.3 Results (identical on 17.12 and 16.2)
+| Run | Result |
+|---|---|
+| `test_b2_schema_static.py` | 64 passed |
+| `test_b2_schema_postgres.py` | 98 passed, none skipped |
+| `test_b2_reconcile.py` / `test_profile_isolation.py` | 121 / 25 passed |
+| Rollback dependency and ownership regressions (`-k` subset) | 32 passed |
+| Full backend suite, with / without test database | 1006 passed / 908 passed + 98 skipped |
+| Rehearsal A-I | passed; `LEGACY→APPLIED→LEGACY→APPLIED`; legacy checksums and `xmin`/`ctid` identical |
+
+No `sciphr_*` database was left on either server. The index + CHECK + DEFAULT case refuses rollback with and without `--allow-data-loss`, and the independent objects survive.
+Alternating-address tests need `listen_addresses=127.0.0.1,127.0.0.2`; the one that connects to 127.0.0.2 skips otherwise.
+
+### 11.4 Limitations
+- `CREATE`/`DROP DATABASE` cannot run in a transaction, so a local statement-level proxy that switches backends between statements on one client connection is not detected.
+- Pre-existing, not changed here: per-column statistics target, storage mode and compression set on a B2 column are not read by the ownership check, so rollback would drop them with the column.
+- The production gate, backup procedure, Supabase schema/version comparison and H12 sign-off remain open (§8–9). Supabase and production were never contacted.

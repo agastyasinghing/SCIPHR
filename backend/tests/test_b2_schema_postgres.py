@@ -525,6 +525,8 @@ EXTRA = {
         "CREATE FUNCTION trg_noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
         "CREATE TRIGGER trg_extra BEFORE UPDATE OF career_block_basis ON fighters FOR EACH ROW EXECUTE FUNCTION trg_noop()"],
     "E7_extended_statistics": ["CREATE STATISTICS st_extra ON sex, sex_basis FROM fighters"],
+    "E8_column_option": ["ALTER TABLE fighters ALTER COLUMN sex SET (n_distinct = 5)"],
+    "E9_inherited_column_option": ["ALTER TABLE fights ALTER COLUMN division_std SET (n_distinct_inherited = -0.5)"],
 }
 
 
@@ -538,6 +540,7 @@ def extra_fingerprint(engine):
             "views": c.execute(text("SELECT viewname, definition FROM pg_views WHERE schemaname='public' ORDER BY 1")).all(),
             "triggers": c.execute(text("SELECT tgname FROM pg_trigger WHERE NOT tgisinternal ORDER BY 1")).all(),
             "stats": c.execute(text("SELECT stxname FROM pg_statistic_ext ORDER BY 1")).all(),
+            "column_options": c.execute(text("SELECT attrelid::regclass::text, attname, attoptions::text FROM pg_attribute WHERE attrelid IN ('public.fighters'::regclass,'public.fights'::regclass) AND attnum > 0 ORDER BY 1,2")).all(),
             "fighters": c.execute(text("SELECT md5(f::text) FROM fighters f ORDER BY id")).all(),
             "fights": c.execute(text("SELECT md5(f::text) FROM fights f ORDER BY id")).all(),
         }
@@ -625,3 +628,219 @@ def test_object_fingerprint_guard_rolls_back_an_unexpected_implicit_change(pg, m
     with pytest.raises(b2s.MigrationError, match="outside the B2 manifest"):
         b2s.apply_forward(pg)
     assert snap(pg) == before
+
+
+# =========================================================================== #
+# R2 — P1-A: the verified connection is the mutation connection                #
+# =========================================================================== #
+import psycopg2  # noqa: E402
+from sqlalchemy import event  # noqa: E402
+from sqlalchemy.pool import NullPool  # noqa: E402
+
+OVERRIDE = "engine overrides how it connects"
+
+
+def alternating_admin(admin_url, first="127.0.0.1", second="127.0.0.2"):
+    """Codex's reproduction: every new connection goes to the other address."""
+    opened = []
+
+    def creator():
+        host = (first, second)[len(opened) % 2]
+        opened.append(host)
+        return psycopg2.connect(host=host, port=admin_url.port or 5432, user=admin_url.username,
+                                password=admin_url.password or None, dbname=admin_url.database)
+
+    return create_engine(admin_url, creator=creator, poolclass=NullPool, isolation_level="AUTOCOMMIT"), opened
+
+
+def require_second_loopback(admin_url):
+    try:
+        psycopg2.connect(host="127.0.0.2", port=admin_url.port or 5432, user=admin_url.username,
+                         password=admin_url.password or None, dbname=admin_url.database,
+                         connect_timeout=3).close()
+    except psycopg2.OperationalError:
+        pytest.skip("server does not listen on 127.0.0.2 (start it with listen_addresses=127.0.0.1,127.0.0.2)")
+
+
+@pytest.fixture()
+def admin():
+    engine, url = rh.admin_engine()
+    yield engine, url
+    engine.dispose()
+
+
+def test_alternating_nullpool_create_refused_and_nothing_created(admin):
+    engine, url = admin
+    bad, opened = alternating_admin(url)
+    before = sciphr_dbs(engine)
+    with pytest.raises(b2s.TargetRefused, match=OVERRIDE):
+        rh.create_disposable_db(bad, url)
+    assert opened == [] and sciphr_dbs(engine) == before
+
+
+def test_alternating_nullpool_drop_refused_and_database_retained(pg, admin):
+    engine, url = admin
+    bad, opened = alternating_admin(url)
+    before = sciphr_dbs(engine)
+    with pytest.raises(b2s.TargetRefused, match=OVERRIDE):
+        rh.drop_disposable_db(bad, pg.url.database)
+    assert opened == [] and sciphr_dbs(engine) == before and pg.url.database in before
+    assert state(pg)["status"] == "LEGACY"
+
+
+def test_binding_alone_refuses_a_redirected_address(pg, admin, monkeypatch):
+    """Second layer on its own: the connection acquired is the 127.0.0.2 one."""
+    engine, url = admin
+    require_second_loopback(url)
+    monkeypatch.setattr(b2s, "verify_connect_path", lambda e: None)
+    before = sciphr_dbs(engine)
+    for action in (lambda e: rh.create_disposable_db(e, url),
+                   lambda e: rh.drop_disposable_db(e, pg.url.database)):
+        bad, opened = alternating_admin(url, first="127.0.0.2", second="127.0.0.1")
+        with pytest.raises(b2s.TargetRefused, match=r"differ from the validated URL|not loopback"):
+            action(bad)
+        assert opened == ["127.0.0.2"]
+    assert sciphr_dbs(engine) == before
+
+
+def test_create_and_drop_mutate_on_the_connection_that_was_verified(admin, monkeypatch):
+    """With the first layer off, a second connection would go to 127.0.0.2: there must be none."""
+    engine, url = admin
+    monkeypatch.setattr(b2s, "verify_connect_path", lambda e: None)
+    before = sciphr_dbs(engine)
+    one, opened = alternating_admin(url)
+    name, _ = rh.create_disposable_db(one, url, prefix="sciphr_test")
+    assert opened == ["127.0.0.1"]
+    two, opened = alternating_admin(url)
+    rh.drop_disposable_db(two, name)
+    assert opened == ["127.0.0.1"] and sciphr_dbs(engine) == before
+
+
+@pytest.fixture()
+def victim(admin):
+    """A second disposable database standing in for the protected one."""
+    engine, url = admin
+    name, vurl = rh.create_disposable_db(engine, url, prefix="sciphr_test")
+    v = create_engine(vurl)
+    rh.build_legacy_schema(v)
+    rh.seed_synthetic(v)
+    yield v
+    v.dispose()
+    rh.drop_disposable_db(engine, name)
+
+
+@pytest.mark.parametrize("applied", [False, True])
+@pytest.mark.parametrize("layer", ["connect_path", "binding"])
+def test_dbname_override_to_protected_database_is_refused(pg, victim, monkeypatch, layer, applied):
+    if applied:                                       # so that an unguarded rollback WOULD succeed
+        b2s.apply_forward(victim)
+    redirected = create_engine(pg.url, connect_args={"dbname": victim.url.database})
+    env = {"DATABASE_URL": render(victim.url)}
+    match = OVERRIDE
+    if layer == "binding":
+        monkeypatch.setattr(b2s, "verify_connect_path", lambda e: None)
+        match = r"differ from the validated URL \(dbname\)"
+    before = snap(victim), snap(pg)
+    try:
+        for fn in (lambda: b2s.status(redirected, environ=env),
+                   lambda: b2s.apply_forward(redirected, environ=env),
+                   lambda: b2s.apply_rollback(redirected, environ=env),
+                   lambda: b2s.apply_rollback(redirected, allow_data_loss=True, environ=env),
+                   lambda: rh.build_legacy_schema(redirected, env),
+                   lambda: rh.seed_synthetic(redirected, env),
+                   lambda: rh.behaviour_checks(redirected, env)):
+            with pytest.raises(b2s.TargetRefused, match=match):
+                fn()
+    finally:
+        redirected.dispose()
+    assert (snap(victim), snap(pg)) == before
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"connect_args": {"host": "127.0.0.2"}}, {"connect_args": {"hostaddr": "127.0.0.2"}},
+    {"connect_args": {"port": 1}}, {"connect_args": {"options": "-c search_path=pg_temp"}},
+    {"connect_args": {"dsn": "dbname=postgres"}}, {"connect_args": {"service": "prod"}}])
+def test_every_connect_args_override_is_refused_without_connecting(pg, kwargs):
+    bad = create_engine(pg.url, **kwargs)
+    before = snap(pg)
+    for fn in (b2s.status, b2s.apply_forward, b2s.apply_rollback):
+        with pytest.raises(b2s.TargetRefused, match=OVERRIDE):
+            fn(bad)
+    assert snap(pg) == before
+
+
+def test_do_connect_hook_is_refused(pg):
+    hooked = create_engine(pg.url)
+    event.listen(hooked, "do_connect", lambda *a: None)
+    with pytest.raises(b2s.TargetRefused, match=OVERRIDE):
+        b2s.apply_forward(hooked)
+    assert state(pg)["status"] == "LEGACY"
+
+
+def test_effective_identity_is_compared_with_protected_urls(pg):
+    """The check on the live connection, independent of the URL-text gate."""
+    for var in b2s.PROTECTED_ENV_VARS:
+        with pg.connect() as c:
+            with pytest.raises(b2s.TargetRefused, match=f"same database as {var}"):
+                b2s.verify_bound_connection(c, pg.url, {var: render(url_of(pg, host="localhost"))})
+
+
+def test_valid_local_connection_create_up_down_drop(admin):
+    engine, url = admin
+    before = sciphr_dbs(engine)
+    name, durl = rh.create_disposable_db(engine, url, prefix="sciphr_test")
+    db = create_engine(durl)
+    try:
+        rh.build_legacy_schema(db)
+        assert b2s.apply_forward(db)["after"] == "APPLIED"
+        assert b2s.apply_rollback(db)["after"] == "LEGACY"
+        assert b2s.apply_forward(db)["after"] == "APPLIED"
+    finally:
+        db.dispose()
+        rh.drop_disposable_db(engine, name)
+    assert sciphr_dbs(engine) == before
+
+
+# =========================================================================== #
+# R2 — P1-B: internal column options on the real server                        #
+# =========================================================================== #
+
+def b2_options(engine):
+    with engine.connect() as c:
+        version = int(c.execute(text("SELECT current_setting('server_version_num')")).scalar())
+        rows = c.execute(text("SELECT attname, attoptions FROM pg_attribute WHERE attrelid = "
+                              "'public.fighters'::regclass AND attname = ANY(:n)"), {"n": NEW["fighters"]}).all()
+        c.rollback()
+    return version, dict(rows)
+
+
+def test_clean_columns_pass_with_whatever_this_server_writes_into_attoptions(pg):
+    b2s.apply_forward(pg)
+    version, options = b2_options(pg)
+    assert len(options) == 13
+    for value in options.values():
+        if version >= 170000:                    # observed on 17.12; absent on 16.2
+            assert value is None or (len(value) == 1 and re.fullmatch(r"pg_attver=[0-9]+", value[0])), value
+        else:
+            assert value is None
+    assert state(pg)["status"] == "APPLIED" and state(pg)["issues"] == []
+
+
+def test_ddl_cannot_forge_or_change_the_internal_option(pg):
+    b2s.apply_forward(pg)
+    version, before = b2_options(pg)
+    try:
+        run(pg, "ALTER TABLE fighters ALTER COLUMN sex SET (pg_attver = 1)")
+    except Exception as exc:                     # noqa: BLE001  (16: unrecognized parameter)
+        assert version < 170000 and "unrecognized parameter" in str(exc)
+    assert b2_options(pg)[1] == before           # 17: accepted but ignored
+    with pytest.raises(Exception, match="unrecognized parameter"):
+        run(pg, "ALTER TABLE fighters ALTER COLUMN sex SET (pg_other = 1)")
+
+
+def test_user_option_beside_the_internal_one_is_refused_then_allowed_once_reset(pg):
+    b2s.apply_forward(pg)
+    run(pg, "ALTER TABLE fighters ALTER COLUMN sex SET (n_distinct = 5)")
+    assert state(pg)["issues"] == ["UNOWNED_COLUMN_ATTRIBUTE:fighters.sex:options"]
+    run(pg, "ALTER TABLE fighters ALTER COLUMN sex RESET (n_distinct)")
+    assert b2s.apply_rollback(pg)["after"] == "LEGACY"

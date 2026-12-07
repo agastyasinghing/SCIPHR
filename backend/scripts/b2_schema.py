@@ -103,6 +103,14 @@ def load_sql(direction: str, manifest: Optional[Dict[str, Any]] = None) -> str:
 #                      server behind a tunnel cannot read the file, so it is refused.
 # Every mutation entry point (apply_forward, apply_rollback, _run, and the
 # harness's CREATE/DROP DATABASE) runs 1-3 itself; none relies on its caller.
+#
+# A check is only worth anything for the connection it ran on, and a URL is only
+# worth anything if it is what the Engine actually connects with.  So (R2):
+#   - an Engine whose connect path is overridden (connect_args, creator, custom
+#     pool, do_connect hook) is refused before it connects;
+#   - 2 and 3 run on the SAME connection that then performs the mutation, and bind
+#     that connection (libpq parameters, current_database(), server port) to the
+#     validated URL and to the protected targets.
 
 PROTECTED_ENV_VARS = ("DATABASE_URL", "SCIPHR_PROTECTED_DATABASE_URL")
 LOOPBACK_ADDRS = frozenset({"127.0.0.1", "::1"})
@@ -141,7 +149,13 @@ def _check_common(url_text: Optional[str], environ: Dict[str, str]) -> URL:
                             "overrides can re-route the connection); refused")
     if (u.host or "") not in LOOPBACK_HOSTS or "," in (u.host or ""):
         raise TargetRefused("target host is not loopback (127.0.0.1/localhost/::1); refused")
-    mine = _identity(u)
+    _, port, database = _identity(u)
+    refuse_if_protected(port, database, environ)
+    return u
+
+
+def refuse_if_protected(port: int, database: Optional[str], environ: Dict[str, str]) -> None:
+    """Refuse a loopback (port, database) that is the same as any protected URL."""
     for var in PROTECTED_ENV_VARS:
         prot = environ.get(var)
         if not prot:
@@ -150,10 +164,9 @@ def _check_common(url_text: Optional[str], environ: Dict[str, str]) -> URL:
             p = make_url(prot)
         except Exception:                                      # noqa: BLE001
             raise TargetRefused(f"{var} is set but unparseable; cannot prove the target differs; refused") from None
-        if p.drivername.startswith("postgres") and (_host_class(p.host), p.port or 5432) == mine[:2] \
-                and (p.database == mine[2] or not p.database or not mine[2]):
+        if p.drivername.startswith("postgres") and (_host_class(p.host), p.port or 5432) == ("loopback", port) \
+                and (p.database == database or not p.database or not database):
             raise TargetRefused(f"target is the same database as {var} (host spelling is irrelevant); refused")
-    return u
 
 
 def validate_target_url(url_text, environ: Optional[Dict[str, str]] = None) -> URL:
@@ -175,16 +188,47 @@ def target_from_env(environ: Optional[Dict[str, str]] = None) -> URL:
     return validate_target_url(env.get(ENV_VAR), env)
 
 
+def verify_connect_path(engine) -> None:
+    """Refuse an Engine that would not connect with exactly what its URL says.
+
+    Reads SQLAlchemy internals (the default creator's closure), so anything unexpected,
+    including a future SQLAlchemy layout change, fails closed.  Never opens a connection.
+    """
+    try:
+        creator = engine.pool._creator
+        cells = {n: c.cell_contents for n, c in zip(creator.__code__.co_freevars, creator.__closure__)}
+        cargs, cparams = engine.dialect.create_connect_args(engine.url)
+        plain = (creator.__module__ == "sqlalchemy.engine.create"
+                 and len(engine.dialect.dispatch.do_connect) == 0
+                 and list(cells["cargs"]) == list(cargs) and cells["cparams"] == cparams)
+    except Exception:                                          # noqa: BLE001
+        plain = False
+    if not plain:
+        raise TargetRefused("engine overrides how it connects (connect_args, creator, pool or do_connect "
+                            "hook); the validated URL would not describe the connection; refused")
+
+
 def guard_engine(engine, environ: Optional[Dict[str, str]] = None) -> URL:
-    """URL-level gate applied to any Engine handed to a mutation entry point."""
-    return validate_target_url(engine.url.render_as_string(hide_password=False), environ)
+    """Pre-connection gate applied to any Engine handed to a mutation entry point."""
+    u = validate_target_url(engine.url.render_as_string(hide_password=False), environ)
+    verify_connect_path(engine)
+    return u
+
+
+def guard_admin_engine(engine, environ: Optional[Dict[str, str]] = None) -> URL:
+    """Same, for the maintenance connection used to CREATE/DROP disposable databases."""
+    u = validate_admin_url(engine.url.render_as_string(hide_password=False), environ)
+    if not u.database:
+        raise TargetRefused("the maintenance URL must name its database explicitly; refused")
+    verify_connect_path(engine)
+    return u
 
 
 def server_identity(conn) -> Dict[str, Any]:
-    row = conn.execute(text("SELECT current_database(), inet_server_addr()::text, "
+    row = conn.execute(text("SELECT current_database(), inet_server_addr()::text, inet_server_port(), "
                             "current_setting('server_version')")).one()
-    db, addr, ver = row
-    return {"database": db, "server_addr": addr, "server_version": ver}
+    db, addr, port, ver = row
+    return {"database": db, "server_addr": addr, "server_port": port, "server_version": ver}
 
 
 def _addr_is_loopback(addr: Optional[str]) -> bool:
@@ -228,6 +272,34 @@ def verify_effective_server(conn, *, require_disposable_db: bool = True) -> Dict
     return ident
 
 
+def verify_bound_connection(conn, url: URL, environ: Optional[Dict[str, str]] = None, *,
+                            require_disposable_db: bool = True) -> Dict[str, Any]:
+    """Authorise a mutation on THIS connection only: it must be the one the validated URL
+    names, pass the effective-server checks, and not be a protected target."""
+    env = dict(os.environ) if environ is None else environ
+    try:
+        dsn = conn.connection.dbapi_connection.get_dsn_parameters()
+    except Exception:                                          # noqa: BLE001
+        raise TargetRefused("cannot read the connection's effective parameters; refused") from None
+    host, port = (url.host or "").lower(), url.port or 5432
+    hostaddr = dsn.get("hostaddr")
+    mismatched = [k for k, bad in (
+        ("dbname", not url.database or dsn.get("dbname") != url.database),
+        ("host", (dsn.get("host") or "").lower() != host),
+        ("port", str(dsn.get("port") or 5432) != str(port)),
+        ("hostaddr", bool(hostaddr) and hostaddr != host
+                     and not (host == "localhost" and hostaddr in LOOPBACK_ADDRS)),
+        ("options", bool((dsn.get("options") or "").strip()))) if bad]
+    if mismatched:
+        raise TargetRefused(f"connection parameters differ from the validated URL ({', '.join(mismatched)}); refused")
+    ident = verify_effective_server(conn, require_disposable_db=require_disposable_db)
+    if ident["database"] != url.database:
+        raise TargetRefused(f"connected database {ident['database']!r} is not the one the URL names; refused")
+    for p in {port, ident["server_port"] or port}:
+        refuse_if_protected(p, ident["database"], env)
+    return ident
+
+
 def verify_connected_target(conn) -> Dict[str, Any]:
     return verify_effective_server(conn, require_disposable_db=True)
 
@@ -249,7 +321,7 @@ _REL_SQL = text(
 
 _ATTR_SQL = text(
     "SELECT a.attname, a.attidentity::text, a.attgenerated::text, a.attacl IS NOT NULL, "
-    "a.attoptions IS NOT NULL, a.attfdwoptions IS NOT NULL, a.attislocal, a.attinhcount, "
+    "a.attoptions, a.attfdwoptions IS NOT NULL, a.attislocal, a.attinhcount, "
     "(SELECT pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum) "
     "FROM pg_attribute a WHERE a.attrelid = ('public.' || :t)::regclass AND a.attnum > 0 "
     "AND NOT a.attisdropped AND a.attname = ANY(:cols)")
@@ -258,6 +330,20 @@ _DEP_SQL = text(
     "FROM pg_depend d JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid "
     "WHERE d.refclassid = 'pg_class'::regclass AND d.refobjid = ('public.' || :t)::regclass "
     "AND a.attname = ANY(:cols) AND NOT a.attisdropped ORDER BY 1, 2")
+
+
+# PostgreSQL 17 keeps internal "pg_" entries in attoptions that DDL cannot set; the only one is
+# pg_attver (https://www.postgresql.org/docs/17/catalog-pg-attribute.html).  Observed on 17.12:
+# every column carries it, and ALTER ... SET/RESET (pg_attver) leaves the stored value unchanged.
+_INTERNAL_ATTVER_RE = re.compile(r"pg_attver=[0-9]+")
+
+
+def has_unowned_options(attoptions: Optional[List[str]], server_version_num: int) -> bool:
+    """True unless attoptions is absent or is exactly PostgreSQL 17's internal pg_attver entry."""
+    if attoptions is None:
+        return False
+    return not (170000 <= server_version_num < 180000 and len(attoptions) == 1
+                and _INTERNAL_ATTVER_RE.fullmatch(attoptions[0]) is not None)
 
 
 def b2_column_findings(conn, manifest: Dict[str, Any]) -> Dict[str, Any]:
@@ -272,12 +358,13 @@ def b2_column_findings(conn, manifest: Dict[str, Any]) -> Dict[str, Any]:
     owned = {(i["table"], i["columns"][0], f"index {i['name']}") for i in manifest["new_indexes"]}
     issues: List[str] = []
     dependents: List[str] = []
+    version = int(conn.execute(text("SELECT current_setting('server_version_num')")).scalar())
     for table, cols in manifest["new_columns"].items():
         names = [c["name"] for c in cols]
         for (n, ident, gen, acl, opts, fdw, local, inh, default) in conn.execute(
                 _ATTR_SQL, {"t": table, "cols": names}).all():
             for label, bad in (("default", default is not None), ("identity", ident not in ("", None)),
-                               ("generated", gen not in ("", None)), ("acl", acl), ("options", opts or fdw),
+                               ("generated", gen not in ("", None)), ("acl", acl), ("options", has_unowned_options(opts, version) or fdw),
                                ("inheritance", (not local) or inh != 0)):
                 if bad:
                     issues.append(f"UNOWNED_COLUMN_ATTRIBUTE:{table}.{n}:{label}")
@@ -397,13 +484,13 @@ def b2_data_rows(conn, manifest: Optional[Dict[str, Any]] = None) -> Dict[str, i
 
 def _run(engine, direction: str, *, allow_data_loss: bool = False,
          environ: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
-    guard_engine(engine, environ)                                 # URL-level gate, before any connection
+    url = guard_engine(engine, environ)                           # URL + connect path, before any connection
     m = load_manifest()
     sql = load_sql(direction, m)                                  # hash-pinned
     want_before, want_after = (("LEGACY", "APPLIED") if direction == "up" else ("APPLIED", "LEGACY"))
     with engine.connect() as conn:
         with conn.begin():                                        # one transaction; rollback on any error
-            ident = verify_effective_server(conn)                  # actual server identity + locality, pre-mutation
+            ident = verify_bound_connection(conn, url, environ)    # THIS connection performs the mutation
             def _require(st):
                 if st["status"] != want_before:
                     raise MigrationError(
@@ -444,9 +531,9 @@ def apply_rollback(engine, *, allow_data_loss: bool = False,
 
 
 def status(engine, *, environ: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
-    guard_engine(engine, environ)
+    url = guard_engine(engine, environ)
     with engine.connect() as conn:
-        ident = verify_effective_server(conn)
+        ident = verify_bound_connection(conn, url, environ)
         st = inspect_state(conn)
         conn.rollback()
     return {"target": ident, **st}
