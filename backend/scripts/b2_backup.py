@@ -9,8 +9,14 @@ captures are encrypted beside it.  The manifest holds no row data and no secrets
         --ca CA.pem --out DIR_OUTSIDE_THE_REPOSITORY --pg-bin DIR [--freeze]
 
 ``--freeze`` asks for a migration baseline.  The mode is recorded as ``freeze`` only if every
-measured check passes.  The checks detect writes and visible writers; they cannot prove that an
-application is suspended, which remains for the approver to confirm.
+measured check passes.  The checks detect writes and visible writers; they are NOT an enforced
+write freeze and cannot prove that an application is suspended: the operator must suspend every
+writer and the approver must confirm it.
+
+The only backend the runner can prove to be its own while sampling is the sampling one.  Every
+other session of the same role counts.  Behind a connection pooler, backends left over from this
+tool's own pg_dump/pg_dumpall cannot be told apart from anyone else's, so freeze mode fails
+there; use the direct connection for a migration baseline.
 
 SELECT, pg_dump and pg_dumpall only.  The passphrase is random and stored only protected by
 Windows DPAPI beside the backup: copy it to a password manager.  Windows only.
@@ -121,15 +127,22 @@ def _read_only(conn) -> None:
     conn.execute(text("SET LOCAL row_security = off"))
 
 
+# application_name is deliberately not used: a pooler rewrites it, and any client can choose it
+OTHER_SESSIONS_SQL = (
+    "SELECT pid, backend_start::text, coalesce(application_name, '') AS application_name, state, "
+    "backend_xid IS NOT NULL AS writing FROM pg_stat_activity WHERE datname = current_database() "
+    "AND pid <> pg_backend_pid() AND usename = current_user ORDER BY pid")
+
+
 def freeze_sample(conn) -> Dict[str, Any]:
     """What can be observed about writers right now (SELECT only)."""
     one = lambda sql: conn.execute(text(sql)).scalar()
     return {
         "write_transactions": one("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
                                   "AND pid <> pg_backend_pid() AND backend_xid IS NOT NULL"),
-        "role_sessions": one("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
-                             "AND pid <> pg_backend_pid() AND usename = current_user "
-                             "AND coalesce(application_name, '') <> 'sciphr-b2-gate'"),
+        "role_sessions": [dict(r) for r in conn.execute(text(OTHER_SESSIONS_SQL)).mappings()],
+        # without this, other roles' transaction ids read as NULL and a writer would be invisible
+        "sees_all_activity": one("SELECT pg_has_role(current_user, 'pg_read_all_stats', 'USAGE')"),
         "public_write_grants": one(
             "SELECT count(*) FROM pg_roles r CROSS JOIN pg_class c WHERE r.rolname IN ('anon', 'authenticated') "
             "AND c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p', 'v', 'm', 'f') "
@@ -143,7 +156,8 @@ def freeze_sample(conn) -> Dict[str, Any]:
 def freeze_checks(before: Dict[str, Any], after: Dict[str, Any], man: Dict[str, Any]) -> Dict[str, bool]:
     return {
         "no_write_transactions": before["write_transactions"] == 0 and after["write_transactions"] == 0,
-        "no_other_sessions_for_role": before["role_sessions"] == 0 and after["role_sessions"] == 0,
+        "no_other_sessions_for_role": not before["role_sessions"] and not after["role_sessions"],
+        "session_activity_visible": before["sees_all_activity"] is True and after["sees_all_activity"] is True,
         "public_roles_cannot_write": before["public_write_grants"] == 0 and after["public_write_grants"] == 0,
         "write_counters_unchanged": before["write_counters"] == after["write_counters"],
         "sequences_unchanged": man["sequences_S0"] == man["sequences_S1"],
@@ -227,6 +241,7 @@ def run_backup(*, ca_file: str, out_root: str, pg_bin: str, environ: Optional[Di
                 _read_only(conn)
                 after_sample = freeze_sample(conn)
         man["freeze_checks"] = freeze_checks(before, after_sample, man)
+        man["other_sessions"] = {"before": before["role_sessions"], "after": after_sample["role_sessions"]}
         man["mode"] = "freeze" if freeze and all(man["freeze_checks"].values()) else "rehearsal"
         man["end_utc"] = utc()
         with open(os.path.join(out, "manifest.json"), "x", encoding="utf-8") as fh:
@@ -250,6 +265,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         with open(os.path.join(out, "manifest.json"), encoding="utf-8") as fh:
             man = json.load(fh)
         print("mode", man["mode"], json.dumps(man["freeze_checks"]))
+        for when, sessions in man["other_sessions"].items():
+            for s in sessions:
+                print(f"other session ({when}): pid {s['pid']} app {s['application_name']!r} state {s['state']} "
+                      f"since {s['backend_start']}")
         print("manifest sha256", gate._sha_file(os.path.join(out, "manifest.json")))
         print("Copy the passphrase (passphrase.dpapi) into a password manager now.")
         if args.freeze and man["mode"] != "freeze":

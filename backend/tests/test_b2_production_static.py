@@ -454,3 +454,31 @@ def test_restore_comparison_flags_missing_and_changed_platform_items():
     assert found["schemas:auth"]["change"] == "differs" and all(d["problem"] for d in found.values())
     # column positions: gaps left by dropped columns do not make a restored copy different
     assert rc._ranked([["t", "a", 1], ["t", "c", 5], ["u", "z", 3]]) == [["t", "a", 1], ["t", "c", 2], ["u", "z", 1]]
+
+
+def _sample(**changes):
+    return {"write_transactions": 0, "role_sessions": [], "sees_all_activity": True, "public_write_grants": 0,
+            "write_counters": [], **changes}
+
+
+@pytest.mark.parametrize("changes,failed", [
+    ({"role_sessions": [{"pid": 1, "application_name": "Supavisor"}]}, "no_other_sessions_for_role"),
+    ({"role_sessions": [{"pid": 1, "application_name": "sciphr-b2-gate"}]}, "no_other_sessions_for_role"),
+    ({"sees_all_activity": False}, "session_activity_visible"),
+])
+@pytest.mark.parametrize("side", ["before", "after"])
+def test_freeze_checks_fail_closed_on_either_sample(changes, failed, side):
+    from scripts import b2_backup as bk
+    man = {"sequences_S0": 1, "sequences_S1": 1, "tables": 1, "tables_after_dump": 1}
+    samples = {"before": _sample(), "after": _sample()}
+    clean = bk.freeze_checks(samples["before"], samples["after"], man)
+    assert set(clean) == set(gate.FREEZE_CHECKS) and all(clean.values())
+    samples[side] = _sample(**changes)
+    result = bk.freeze_checks(samples["before"], samples["after"], man)
+    assert [k for k, v in result.items() if not v] == [failed]
+
+
+def test_session_detection_does_not_trust_application_names():
+    from scripts import b2_backup as bk
+    where = bk.OTHER_SESSIONS_SQL.split(" WHERE ")[1]
+    assert "application_name" not in where and "pid <> pg_backend_pid()" in where

@@ -448,7 +448,8 @@ def test_real_backup_and_restore_acceptance_authorise_up_and_down(supabase_like,
            "CREATE SCHEMA auth; CREATE TABLE auth.users (id int); "
            "CREATE FUNCTION auth.noop() RETURNS event_trigger LANGUAGE plpgsql AS 'BEGIN END'; "
            "CREATE EVENT TRIGGER zz_watch ON ddl_command_end EXECUTE FUNCTION auth.noop(); "
-           "ALTER TABLE fighters ADD COLUMN zz int; ALTER TABLE fighters DROP COLUMN zz")
+           "ALTER TABLE fighters ADD COLUMN zz int; ALTER TABLE fighters DROP COLUMN zz; "
+           "CREATE PUBLICATION zz_empty_pub")
     empty = tmp_path / "none.json"
     empty.write_text(json.dumps({"schema": gate.EXCEPTIONS_SCHEMA, "exceptions": []}))
 
@@ -477,3 +478,85 @@ def test_real_backup_and_restore_acceptance_authorise_up_and_down(supabase_like,
     after, report = _backup_and_check(db, tmp_path / "applied", str(excepted))
     assert report["accepted"] is True, (report["checks"], report["security_differences"])
     assert db.run("down", _approve(db, tmp_path, after, "down", "end-to-end-down-01"))["after"] == "LEGACY"
+
+
+@pytest.mark.parametrize("name", ["sciphr-b2-gate", "Supavisor"])
+def test_any_other_session_of_the_role_is_seen_whatever_it_calls_itself(db, name):
+    from scripts import b2_backup as bk
+
+    def sample(conn):
+        with conn.begin():
+            return bk.freeze_sample(conn)
+
+    db.engine.dispose()
+    sampler = create_engine(db.url, connect_args={"application_name": "Supavisor"})
+    other = create_engine(db.url, connect_args={"application_name": name})
+    try:
+        with sampler.connect() as conn:
+            assert sample(conn)["role_sessions"] == []                 # the sampling backend itself is excluded
+            with other.connect() as intruder:
+                pid = intruder.execute(text("SELECT pg_backend_pid()")).scalar()
+                intruder.rollback()                                    # idle, no write, no transaction
+                seen = sample(conn)["role_sessions"]
+            assert [(s["pid"], s["application_name"]) for s in seen] == [(pid, name)]
+    finally:
+        other.dispose()
+        sampler.dispose()
+
+
+# --- H12-2C: what the two proposed default-privilege statements do (disposable database only) --------
+H12_2C = ("ALTER DEFAULT PRIVILEGES FOR ROLE postgres REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC",
+          "ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public REVOKE EXECUTE ON FUNCTIONS FROM anon, authenticated")
+H12_2C_UNDO = ("ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO anon, authenticated",
+               "ALTER DEFAULT PRIVILEGES FOR ROLE postgres GRANT EXECUTE ON FUNCTIONS TO PUBLIC")
+
+
+def test_h12_2c_effects_on_public_other_schemas_existing_functions_and_undo(db):
+    roles = ("anon", "authenticated", "service_role")
+    with db.engine.connect() as c:                       # everything is rolled back, roles included
+        def run(sql):
+            return c.exec_driver_sql(sql)
+
+        def can(fn):
+            return tuple(c.execute(text("SELECT has_function_privilege(:r, :f, 'EXECUTE')"), {"r": r, "f": fn}).scalar()
+                         for r in roles)
+
+        def new(schema, name):
+            run(f"CREATE FUNCTION {schema}.{name}() RETURNS int LANGUAGE sql AS 'SELECT 1'")
+            return can(f"{schema}.{name}()")
+
+        def defaults():
+            return sorted((a, b, k, tuple(sorted(acl.strip("{}").split(",")))) for a, b, k, acl in run(
+                "SELECT defaclrole::regrole::text, defaclnamespace::regnamespace::text, defaclobjtype::text, "
+                "defaclacl::text FROM pg_default_acl").fetchall())
+
+        for role in roles:
+            if not run(f"SELECT 1 FROM pg_roles WHERE rolname = '{role}'").first():
+                run(f"CREATE ROLE {role} NOLOGIN")
+        run("CREATE SCHEMA zz_other; CREATE SCHEMA zz_granted")
+        run("GRANT USAGE ON SCHEMA zz_other, zz_granted TO anon, authenticated, service_role")
+        for schema in ("public", "zz_granted"):          # per-schema grants like the platform's
+            run(f"ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA {schema} "
+                "GRANT EXECUTE ON FUNCTIONS TO anon, authenticated, service_role")
+        assert new("public", "old_f") == (True, True, True)
+        before = defaults()
+        run("CREATE TEMP TABLE zz_fired (tag text) ON COMMIT DROP; "
+            "CREATE FUNCTION zz_other.log() RETURNS event_trigger LANGUAGE plpgsql AS "
+            "'BEGIN INSERT INTO zz_fired VALUES (tg_tag); END'; "
+            "CREATE EVENT TRIGGER zz_log ON ddl_command_end EXECUTE FUNCTION zz_other.log()")
+        run("DELETE FROM zz_fired")
+
+        for statement in H12_2C:
+            run(statement)
+        # event triggers DO fire on these statements
+        assert [r[0] for r in run("SELECT tag FROM zz_fired").fetchall()] == ["ALTER DEFAULT PRIVILEGES"] * 2
+        run("DROP EVENT TRIGGER zz_log")
+
+        assert can("public.old_f()") == (True, True, True)              # existing functions are untouched
+        assert new("public", "new_f") == (False, False, True)
+        assert new("zz_other", "new_f") == (False, False, False)        # GLOBAL effect: no PUBLIC grant anywhere
+        assert new("zz_granted", "new_f") == (True, True, True)         # explicit per-schema grants still apply
+        for statement in H12_2C_UNDO:
+            run(statement)
+        assert defaults() == before and new("zz_other", "after_undo") == (True, True, True)
+        c.rollback()

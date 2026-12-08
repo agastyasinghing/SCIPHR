@@ -162,6 +162,20 @@ def recreate_extensions(cluster: Cluster, platform: Dict[str, Any]) -> None:
             pass
 
 
+def recreate_publications(cluster: Cluster, platform: Dict[str, Any]) -> None:
+    """Publications with no tables can be reproduced exactly; others stay deviations."""
+    for name, (all_tables, ins, upd, dele, trunc, via_root, owner, tables) in sorted(platform["publications"].items()):
+        if all_tables or tables:
+            continue
+        publish = ", ".join(op for op, on in (("insert", ins), ("update", upd), ("delete", dele), ("truncate", trunc)) if on)
+        try:
+            cluster.sql(f'CREATE PUBLICATION "{name}" WITH (publish = \'{publish}\', '
+                        f'publish_via_partition_root = {str(via_root).lower()})')
+            cluster.sql(f'ALTER PUBLICATION "{name}" OWNER TO "{owner}"')
+        except psycopg2.Error:
+            pass
+
+
 def platform_deviations(source: Dict[str, Any], copy: Dict[str, Any], exceptions) -> List[Dict[str, Any]]:
     """Every source item that is missing or different in the copy, with whether it is excepted."""
     out = []
@@ -200,6 +214,7 @@ def restore(cluster: Cluster, man: Dict[str, Any], dump: bytes, roles_sql: str) 
     if done.returncode:
         raise gate.GateRefused("pg_restore failed")
     # what a schema dump does not carry
+    recreate_publications(cluster, man["platform"])
     if any(e.startswith("=") and "U" in e.split("/")[0]
            for _, acl in man["security"]["schema"] for e in str(acl).strip("{}").split(",")):
         cluster.sql("GRANT USAGE ON SCHEMA public TO PUBLIC")

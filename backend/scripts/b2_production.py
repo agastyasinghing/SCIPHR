@@ -52,8 +52,8 @@ BASELINE_FIELDS = ("tables", "sequences", "catalog_security_sha256", "generation
 # command tags the migration SQL issues; an event trigger on any of them fires during up or down
 MIGRATION_TAGS = {"ALTER TABLE", "COMMENT", "CREATE INDEX", "DROP INDEX"}
 SIGNATURE_NAMESPACE = "sciphr-b2-approval"
-FREEZE_CHECKS = ("no_write_transactions", "no_other_sessions_for_role", "public_roles_cannot_write",
-                 "write_counters_unchanged", "sequences_unchanged", "tables_unchanged")
+FREEZE_CHECKS = ("no_write_transactions", "no_other_sessions_for_role", "session_activity_visible",
+                 "public_roles_cannot_write", "write_counters_unchanged", "sequences_unchanged", "tables_unchanged")
 RESTORE_CHECKS = ("dump_hash_verified", "counts_and_digests_equal", "sequences_S2_equal_S0", "next_ids_beyond_max",
                   "security_state_equal", "default_guard_equal", "insert_gate_equal", "app_smoke_legacy",
                   "app_smoke_applied", "public_roles_refused", "default_acl_public_roles_get_nothing",
@@ -608,8 +608,9 @@ PLATFORM_SQL = {
                + _MEMBER.format(cat="pg_proc", oid="p.oid") + " ORDER BY 1)) FROM pg_namespace n WHERE " + _USER_SCHEMA,
     "event_triggers": "SELECT evtname, json_build_array(evtevent, evtenabled::text, evttags, evtfoid::regprocedure::text, "
                       "md5(pg_get_functiondef(evtfoid))) FROM pg_event_trigger",
-    "publications": "SELECT pubname, json_build_array(puballtables, pubinsert, pubupdate, pubdelete, pubtruncate) "
-                    "FROM pg_publication",
+    "publications": "SELECT p.pubname, json_build_array(p.puballtables, p.pubinsert, p.pubupdate, p.pubdelete, "
+                    "p.pubtruncate, p.pubviaroot, pg_get_userbyid(p.pubowner), ARRAY(SELECT t.schemaname || '.' || t.tablename "
+                    "FROM pg_publication_tables t WHERE t.pubname = p.pubname ORDER BY 1)) FROM pg_publication p",
     # setting values are hashed: some platforms keep secrets in them
     "database_settings": "SELECT coalesce(r.rolname, '-') || ':' || split_part(c, '=', 1), md5(c) FROM pg_db_role_setting s "
                          "LEFT JOIN pg_roles r ON r.oid = s.setrole CROSS JOIN unnest(s.setconfig) c "
@@ -652,6 +653,8 @@ def platform_inventory(conn) -> Dict[str, Any]:
         out: Dict[str, Any] = {kind: dict(_query(conn, sql)["rows"]) for kind, sql in PLATFORM_SQL.items()}
         texts = _query(conn, PUBLIC_TEXT_SQL)["rows"]
         routines = _query(conn, EXTENSION_ROUTINES_SQL)["rows"]
+        # not compared: kept so that a reviewer can read what each trigger really does
+        out["definitions"] = dict(_query(conn, "SELECT evtname, pg_get_functiondef(evtfoid) FROM pg_event_trigger")["rows"])
     finally:
         sp.rollback()
     patterns = {f"schemas:{s}": rf'(?<![\w."])"?{re.escape(s)}"?\.' for s in out["schemas"]}
