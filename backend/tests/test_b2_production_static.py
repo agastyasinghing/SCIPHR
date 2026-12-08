@@ -9,8 +9,8 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from scripts import b2_production as gate  # noqa: E402
-from tests.b2_production_helpers import (CODE, FAKE_OBSERVED, SIGNER, iso, make_key, record, sign,  # noqa: E402
-                                         write_files)
+from tests.b2_production_helpers import (CODE, EMPTY_PLATFORM, FAKE_CATALOG, FAKE_OBSERVED, FAKE_SECURITY,  # noqa: E402
+                                         SIGNER, iso, make_key, record, sign, write_files)
 
 REF = gate.PROJECT_REF
 
@@ -194,7 +194,7 @@ def test_complete_evidence_is_accepted_and_a_skipped_write_path_too(tmp_path, ke
 
 
 @pytest.mark.parametrize("text", ["rehearsal passed\n", '{"accepted": true}', "[]",
-                                  '{"schema": "sciphr-b2-restore-1", "accepted": true}'])
+                                  '{"schema": "sciphr-b2-restore-2", "accepted": true}'])
 def test_a_fabricated_one_line_report_is_refused(tmp_path, keys, text):
     rec = _good()
     kw = write_files(tmp_path, rec, keys["private"], report_text=text)
@@ -338,3 +338,119 @@ def test_command_line_reports_a_commit_as_success_even_if_output_fails(monkeypat
     monkeypatch.setattr(sys, "stdout", Closed())
     monkeypatch.setattr(sys, "stderr", Closed())
     assert gate.main(args) == 0
+
+
+@pytest.mark.parametrize("override,field", [
+    ({"security": {"relations": [["fights", "r", "postgres", False, False, None, None]]}}, "catalog_security_sha256"),
+    ({"catalog": {**FAKE_CATALOG, "indexes": [["fights", "extra", "CREATE INDEX", True]]}}, "catalog_security_sha256"),
+    ({"generation": {"fights": 8, "fighters": 32}}, "generation"),
+    ({"default_guard": {"direct_nextval": True, "sequence_oid": 9}}, "default_guard"),
+    ({"insert_inventory": [{"kind": "trigger"}]}, "insert_inventory"),
+])
+def test_stale_backup_with_unchanged_rows_and_sequences_is_refused(tmp_path, keys, override, field):
+    rec = _good()
+    kw = write_files(tmp_path, rec, keys["private"], manifest=override)
+    with pytest.raises(gate.GateRefused, match=f"differs from the backup it cites: {field}$"):
+        _check(rec, kw)
+
+
+def test_complete_sequence_state_is_bound_not_only_its_values(tmp_path, keys):
+    rec = _good()
+    changed = {"columns": ["sequence"], "rows": [["public.fights_id_seq"], ["public.extra_seq"]]}
+    kw = write_files(tmp_path, rec, keys["private"], manifest={"sequences_S0": changed, "sequences_S1": changed})
+    with pytest.raises(gate.GateRefused, match="cites: sequences$"):
+        _check(rec, kw)
+
+
+def test_rollback_needs_a_backup_of_the_applied_state(tmp_path, keys):
+    observed = {**FAKE_OBSERVED, "baseline": {**FAKE_OBSERVED["baseline"], "state": "APPLIED",
+                                              "b2_rows": {"fights": 0, "fighters": 0}}}
+    rec = record(observed, "down")
+    _check(rec, write_files(tmp_path, rec, keys["private"]), action="down")
+    pre = write_files(tmp_path, rec, keys["private"], tag="pre", manifest={"state": "LEGACY"})
+    with pytest.raises(gate.GateRefused, match="backup of the APPLIED schema"):
+        _check(rec, pre, action="down")
+
+
+def _platform():
+    return {**EMPTY_PLATFORM, "schemas": {"auth": ["owner", ["relation users"]]},
+            "event_triggers": {"watch": ["ddl_command_end", "O", None, "auth.f()", "abc"]},
+            "extensions": {"vault": ["1.0", "vault"]}, "server": {"major": 17}, "references": {}}
+
+
+def _exception(dev, **changes):
+    return {"id": dev["id"], "sha256": dev["sha256"], "reason": "r", "verification": "v", "approved_by": "a",
+            "acknowledges_migration_ddl": True, **changes}
+
+
+def _exceptions_file(tmp_path, entries, name="exceptions.json"):
+    path = tmp_path / name
+    path.write_text(json.dumps({"schema": gate.EXCEPTIONS_SCHEMA, "exceptions": entries}))
+    return str(path)
+
+
+def test_only_a_complete_exception_for_the_exact_definition_counts():
+    p = _platform()
+    dev = gate.deviation(p, "event_triggers", "watch")
+    assert dev["fires_on_migration"] is True
+    assert gate.exception_problem(dev, {dev["id"]: _exception(dev)}) is None
+    for bad, why in (({}, "no documented"),
+                     ({dev["id"]: _exception(dev, sha256="0" * 64)}, "different definition"),
+                     ({dev["id"]: _exception(dev, verification=" ")}, "lacks"),
+                     ({dev["id"]: _exception(dev, acknowledges_migration_ddl=False)}, "fires on migration")):
+        assert why in gate.exception_problem(dev, bad)
+    p["references"] = {"schemas:auth": ["routine public.f()"]}
+    used = gate.deviation(p, "schemas", "auth")
+    assert "refer to it" in gate.exception_problem(used, {used["id"]: _exception(used)})
+    major = gate.deviation(p, "server", "major")
+    assert "cannot be excepted" in gate.exception_problem(major, {major["id"]: _exception(major)})
+
+
+def test_event_trigger_tags_decide_whether_it_fires_on_the_migration():
+    def fires(*item):
+        p = {**EMPTY_PLATFORM, "event_triggers": {"t": [*item, "f()", "x"]}}
+        return gate.deviation(p, "event_triggers", "t")["fires_on_migration"]
+
+    assert fires("ddl_command_end", "O", ["ALTER TABLE"]) and fires("sql_drop", "O", None)
+    assert not fires("ddl_command_end", "O", ["CREATE EXTENSION"])
+    assert not fires("ddl_command_end", "D", None) and not fires("login", "O", None)
+
+
+def test_gate_refuses_unexcepted_omitted_or_misdescribed_deviations(tmp_path, keys):
+    p = _platform()
+    devs = [gate.deviation(p, "event_triggers", "watch"), gate.deviation(p, "schemas", "auth")]
+    listed = [{k: d[k] for k in ("kind", "name", "sha256")} for d in devs]
+    full = gate.RehearsalPolicy(keys["signers"], _exceptions_file(tmp_path, [_exception(d) for d in devs]))
+    rec = _good()
+
+    def files(tag, deviations):
+        return write_files(tmp_path, rec, keys["private"], tag=tag, manifest={"platform": p},
+                           report={"platform_deviations": deviations})
+
+    _check(rec, files("ok", listed), policy=full)
+    with pytest.raises(gate.GateRefused, match="not excepted: no documented exception"):
+        _check(rec, files("none", listed))                           # the committed (empty) list
+    with pytest.raises(gate.GateRefused, match="omits event triggers: watch"):
+        _check(rec, files("omit", listed[1:]), policy=full)
+    with pytest.raises(gate.GateRefused, match="misdescribes"):
+        _check(rec, files("lie", [{**listed[0], "sha256": "0" * 64}]), policy=full)
+
+
+def test_committed_exception_list_is_empty_and_a_malformed_one_is_refused(tmp_path):
+    assert gate.load_exceptions(gate.ProductionPolicy().exceptions_file) == {}
+    for body in ("{}", "[]", "x", json.dumps({"schema": gate.EXCEPTIONS_SCHEMA, "exceptions": [{}]})):
+        path = tmp_path / "e.json"
+        path.write_text(body)
+        with pytest.raises(gate.GateRefused, match="malformed"):
+            gate.load_exceptions(str(path))
+
+
+def test_restore_comparison_flags_missing_and_changed_platform_items():
+    from scripts import b2_restore_check as rc
+    source = _platform()
+    copy = {**_platform(), "schemas": {"auth": ["owner", []]}, "extensions": {"vault": ["1.0", "vault"]}}
+    found = {d["id"]: d for d in rc.platform_deviations(source, copy, {})}
+    assert set(found) == {"schemas:auth", "event_triggers:watch", "server:major"} - {"server:major"}
+    assert found["schemas:auth"]["change"] == "differs" and all(d["problem"] for d in found.values())
+    # column positions: gaps left by dropped columns do not make a restored copy different
+    assert rc._ranked([["t", "a", 1], ["t", "c", 5], ["u", "z", 3]]) == [["t", "a", 1], ["t", "c", 2], ["u", "z", 1]]

@@ -11,6 +11,9 @@ from scripts import b2_production as gate
 CODE = {"migration_commit": gate.MIGRATION_COMMIT, "gate_commit": "0" * 40, "manifest_version": "b2-additive-1",
         "up_sha256": "a" * 64, "down_sha256": "b" * 64}
 SIGNER = "approver@test"
+FAKE_SECURITY = {"relations": [["fights", "r", "postgres", True, False, None, None]]}
+FAKE_CATALOG = {"columns": [["fights", "id", "integer", "int4", "NO", None, 1]]}
+EMPTY_PLATFORM = {**{kind: {} for kind in gate.PLATFORM_SQL}, "references": {}}
 
 
 def iso(minutes=0):
@@ -58,6 +61,9 @@ def write_files(folder, rec, private, tag="a", manifest=None, report=None, repor
            "state": rec["baseline"]["state"], "tables": rec["baseline"]["tables"],
            "tables_after_dump": rec["baseline"]["tables"], "sequences_S0": rec["baseline"]["sequences"],
            "sequences_S1": rec["baseline"]["sequences"], "mode": "freeze",
+           "security": FAKE_SECURITY, "catalog": FAKE_CATALOG, "generation": rec["baseline"]["generation"],
+           "default_guard": rec["baseline"]["default_guard"], "insert_inventory": rec["baseline"]["insert_inventory"],
+           "platform": EMPTY_PLATFORM,
            "freeze_checks": {name: True for name in gate.FREEZE_CHECKS},
            "dump": {"file": dump.name, "sha256_plain": "9" * 64, "sha256_encrypted": gate._sha_file(str(dump)),
                     "bytes_encrypted": dump.stat().st_size}}
@@ -68,7 +74,8 @@ def write_files(folder, rec, private, tag="a", manifest=None, report=None, repor
            "manifest_sha256": hashlib.sha256(man_path.read_bytes()).hexdigest(),
            "dump_sha256_plain": man["dump"]["sha256_plain"], "dump_sha256_encrypted": man["dump"]["sha256_encrypted"],
            "sequences_S2": man["sequences_S0"], "tables_restored": man["tables"],
-           "checks": {name: True for name in gate.RESTORE_CHECKS}, "accepted": True, "completed_utc": iso(-20)}
+           "checks": {name: True for name in gate.RESTORE_CHECKS}, "accepted": True, "completed_utc": iso(-20),
+           "platform_deviations": []}
     rep.update(report or {})
     rep_path = folder / f"report_{tag}.json"
     rep_path.write_text(report_text if report_text is not None else json.dumps(rep), encoding="utf-8")
@@ -87,6 +94,7 @@ FAKE_OBSERVED = {
     "database": {"name": "postgres", "oid": 5, "system_identifier": None},
     "role": {"current_user": "postgres", "session_user": "postgres"},
     "baseline": {"state": "LEGACY", "b2_rows": None, "tables": {f"t{i}": {"count": 1, "digest": "d"} for i in range(7)},
-                 "sequences": _SEQUENCES, "catalog_security_sha256": "e" * 64, "generation": {"fights": 7, "fighters": 32},
+                 "sequences": _SEQUENCES,
+                 "catalog_security_sha256": gate._sha_json({"security": FAKE_SECURITY, "catalog": FAKE_CATALOG}), "generation": {"fights": 7, "fighters": 32},
                  "default_guard": {"direct_nextval": True}, "insert_inventory": []},
 }

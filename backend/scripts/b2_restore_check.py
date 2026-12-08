@@ -6,6 +6,10 @@ Restore one backup into a new disposable loopback cluster and record acceptance 
 Writes ``DIR/restore_report.json``.  Every check is run here; none is typed in.  The cluster,
 which holds an unencrypted copy of the data, is deleted afterwards.  Never contacts production:
 every connection made by this program is to 127.0.0.1.  Windows only (passphrase is DPAPI).
+
+Anything outside schema public that the copy lacks or changes is a DEVIATION.  The restore is not
+accepted unless every one has an entry in ``db/b2_production/restore_exceptions.json`` pinned to
+the exact source definition.  Extensions this PostgreSQL installation offers are recreated first.
 """
 
 from __future__ import annotations
@@ -52,9 +56,20 @@ def _canon_acl(value: Any) -> Any:
     return value
 
 
+def _ranked(columns: List[List]) -> List[List]:
+    """Column ORDER within a table, not attribute numbers: dropped columns leave gaps in the source
+    that a restored copy does not have."""
+    seen: Dict[str, int] = {}
+    out = []
+    for row in sorted(columns, key=lambda r: (r[0], r[-1])):
+        seen[row[0]] = seen.get(row[0], 0) + 1
+        out.append(row[:-1] + [seen[row[0]]])
+    return out
+
+
 def comparable(security: Dict[str, List], catalog: Dict[str, List]) -> Dict[str, List[str]]:
-    """Order-independent form of what a restored copy must reproduce.  Platform schemas and event
-    triggers are not restored and are listed as deviations instead."""
+    """Order-independent form of what a restored copy must reproduce in schema public.  Everything
+    outside it is judged separately by ``platform_deviations``."""
     out = {}
     for key in SECURITY_KEYS:
         rows = security[key]
@@ -62,7 +77,8 @@ def comparable(security: Dict[str, List], catalog: Dict[str, List]) -> Dict[str,
             rows = [r for r in rows if r[1] in ("public", "-")]
         out[key] = sorted(json.dumps([_canon_acl(v) for v in r]) for r in rows)
     for key in CATALOG_KEYS:
-        out[key] = sorted(json.dumps(r) for r in catalog[key])
+        rows = _ranked(catalog[key]) if key == "columns" else catalog[key]
+        out[key] = sorted(json.dumps(r) for r in rows)
     return out
 
 
@@ -123,19 +139,50 @@ def observe(cluster: Cluster, role: str, manifest: Dict[str, Any]) -> Dict[str, 
                 conn.execute(text("SET LOCAL row_security = off"))
                 state = b2s.inspect_state(conn, manifest)["status"]
                 obs = gate.observe(conn, manifest)
+                obs["platform"] = gate.platform_inventory(conn)
                 tx.rollback()
     finally:
         engine.dispose()
     return {"state": state, **obs}
 
 
+def recreate_extensions(cluster: Cluster, platform: Dict[str, Any]) -> None:
+    """Best effort, before pg_restore.  Whatever cannot be recreated shows up as a deviation."""
+    available = {r[0] for r in cluster.sql("SELECT name FROM pg_available_extensions")}
+    for name, (version, schema) in sorted(platform["extensions"].items()):
+        if name == "plpgsql" or name not in available or schema == "public":
+            continue
+        try:
+            cluster.sql(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
+            owner = platform["schemas"].get(schema, [None])[0]
+            if owner:
+                cluster.sql(f'ALTER SCHEMA "{schema}" OWNER TO "{owner}"')
+            cluster.sql(f'CREATE EXTENSION "{name}" SCHEMA "{schema}"')
+        except psycopg2.Error:
+            pass
+
+
+def platform_deviations(source: Dict[str, Any], copy: Dict[str, Any], exceptions) -> List[Dict[str, Any]]:
+    """Every source item that is missing or different in the copy, with whether it is excepted."""
+    out = []
+    for kind in sorted(gate.PLATFORM_SQL):
+        for name in sorted(source[kind]):
+            reproduced = copy[kind].get(name) == source[kind][name] and kind != "event_triggers"
+            if not reproduced:
+                dev = gate.deviation(source, kind, name)
+                dev["change"] = "differs" if name in copy[kind] else "missing"
+                dev["problem"] = gate.exception_problem(dev, exceptions)
+                out.append(dev)
+    return out
+
+
 def restore(cluster: Cluster, man: Dict[str, Any], dump: bytes, roles_sql: str) -> List[str]:
-    """§5.3.  Returns the list of deviations."""
-    deviations = ["platform schemas, extensions and event triggers are not reproduced"]
+    """§5.3.  Returns the adjustments made (their effect is judged by the comparisons)."""
+    adjustments: List[str] = []
     lines = []
     for line in roles_sql.replace("\r\n", "\n").split("\n"):
         if "session_preload_libraries" in line:
-            deviations.append("removed role setting: " + line)
+            adjustments.append("removed a session_preload_libraries role setting")
             continue
         lines.append(line)
     done = subprocess.run([cluster.exe("psql"), "-h", "127.0.0.1", "-p", str(cluster.port), "-U", cluster.superuser,
@@ -147,6 +194,7 @@ def restore(cluster: Cluster, man: Dict[str, Any], dump: bytes, roles_sql: str) 
     cluster.sql(f"ALTER ROLE \"{role}\" PASSWORD '{cluster.password}'", db="postgres")
     cluster.sql(f'CREATE DATABASE {DB} TEMPLATE template0 OWNER "{role}"', db="postgres")
     cluster.sql("DROP SCHEMA public")
+    recreate_extensions(cluster, man["platform"])
     done = subprocess.run([cluster.exe("pg_restore"), "-h", "127.0.0.1", "-p", str(cluster.port), "-U", cluster.superuser,
                            "--exit-on-error", f"--dbname={DB}"], input=dump, env=cluster.env, capture_output=True)
     if done.returncode:
@@ -155,12 +203,12 @@ def restore(cluster: Cluster, man: Dict[str, Any], dump: bytes, roles_sql: str) 
     if any(e.startswith("=") and "U" in e.split("/")[0]
            for _, acl in man["security"]["schema"] for e in str(acl).strip("{}").split(",")):
         cluster.sql("GRANT USAGE ON SCHEMA public TO PUBLIC")
-        deviations.append("re-applied PUBLIC usage on schema public")
+        adjustments.append("re-applied PUBLIC usage on schema public")
     for creator, schema, kind, acl in man["security"]["default_acl"]:
         if schema == "-" and kind == "f" and not any(e.startswith("=") for e in acl.strip("{}").split(",")):
             cluster.sql(f'ALTER DEFAULT PRIVILEGES FOR ROLE "{creator}" REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC')
-            deviations.append(f"re-applied global function default for {creator}")
-    return deviations
+            adjustments.append(f"re-applied global function default for {creator}")
+    return adjustments
 
 
 class Backend:
@@ -311,10 +359,12 @@ def probe(check, *args) -> Any:
         return False
 
 
-def acceptance(cluster: Cluster, man: Dict[str, Any], checks: Dict[str, Any]) -> Dict[str, Any]:
+def acceptance(cluster: Cluster, man: Dict[str, Any], checks: Dict[str, Any], exceptions) -> Dict[str, Any]:
     manifest = b2s.load_manifest()
     role = man["role"]["current_user"]
     obs = observe(cluster, role, manifest)
+    deviations = platform_deviations(man["platform"], obs["platform"], exceptions)
+    checks["platform_deviations_covered"] = not any(d["problem"] for d in deviations)
     s2, tables = obs["sequences"], obs["tables"]
     checks["counts_and_digests_equal"] = tables == man["tables"]
     checks["sequences_S2_equal_S0"] = s2 == man["sequences_S0"]
@@ -355,10 +405,12 @@ def acceptance(cluster: Cluster, man: Dict[str, Any], checks: Dict[str, Any]) ->
     cluster.sql(f'REVOKE pg_read_server_files FROM "{role}"')
     cluster.sql(f'REVOKE EXECUTE ON FUNCTION pg_catalog.pg_read_file(text) FROM "{role}"')
     checks["write_path_one_row_expected_id"] = probe(write_path, cluster, role, man, manifest)
-    return {"sequences_S2": s2, "tables_restored": tables, "security_differences": differences}
+    return {"sequences_S2": s2, "tables_restored": tables, "security_differences": differences,
+            "platform_deviations": deviations}
 
 
-def run_check(*, backup_dir: str, pg_bin: str, code_check=gate.code_identity) -> Dict[str, Any]:
+def run_check(*, backup_dir: str, pg_bin: str, code_check=gate.code_identity,
+              exceptions_file: str = gate.EXCEPTIONS_FILE) -> Dict[str, Any]:
     backup_dir = os.path.abspath(backup_dir)
     tool_commit = code_check()["gate_commit"]
     manifest_path = os.path.join(backup_dir, "manifest.json")
@@ -366,6 +418,7 @@ def run_check(*, backup_dir: str, pg_bin: str, code_check=gate.code_identity) ->
     man = json.loads(body)
     if man.get("schema") != gate.BACKUP_SCHEMA:
         raise gate.GateRefused("not a current backup manifest")
+    exceptions = gate.load_exceptions(exceptions_file)
     checks: Dict[str, Any] = {name: False for name in gate.RESTORE_CHECKS}
     work = tempfile.mkdtemp(prefix="sciphr_restore_")
     subprocess.run(["icacls", work, "/inheritance:r", "/grant:r", os.environ["USERNAME"] + ":(OI)(CI)F"],
@@ -392,8 +445,8 @@ def run_check(*, backup_dir: str, pg_bin: str, code_check=gate.code_identity) ->
             roles_sql = roles_sql.replace("CREATE ROLE supabase_admin;", "")
         cluster.start()
         started = True
-        deviations = restore(cluster, man, plain["dump"], roles_sql)
-        details = acceptance(cluster, man, checks)
+        adjustments = restore(cluster, man, plain["dump"], roles_sql)
+        details = acceptance(cluster, man, checks, exceptions)
     finally:
         if started:
             cluster.stop()
@@ -402,7 +455,7 @@ def run_check(*, backup_dir: str, pg_bin: str, code_check=gate.code_identity) ->
     report = {"schema": gate.RESTORE_SCHEMA, "tool_commit": tool_commit,
               "manifest_sha256": hashlib.sha256(body).hexdigest(),
               "dump_sha256_plain": man["dump"]["sha256_plain"], "dump_sha256_encrypted": man["dump"]["sha256_encrypted"],
-              "checks": checks, "accepted": accepted, "deviations": deviations,
+              "checks": checks, "accepted": accepted, "adjustments": adjustments,
               "plaintext_copy_deleted": not os.path.exists(work), "completed_utc": bk.utc(), **details}
     with open(os.path.join(backup_dir, "restore_report.json"), "w", encoding="utf-8") as fh:
         json.dump(report, fh, indent=2)
@@ -424,6 +477,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
     for name, value in report["checks"].items():
         print(f"{value!s:8s} {name}")
+    for d in report["platform_deviations"]:
+        refs = f" referenced by {d['referenced_by_public']}" if d["referenced_by_public"] else ""
+        fires = " [fires on migration DDL]" if d["fires_on_migration"] else ""
+        print(f"deviation {d['id']} ({d['change']}){fires}{refs}\n    sha256 {d['sha256']}\n    "
+              f"{'excepted' if not d['problem'] else 'NOT EXCEPTED: ' + d['problem']}")
     print("accepted", report["accepted"], "| security differences", report["security_differences"])
     return 0 if report["accepted"] else 1
 

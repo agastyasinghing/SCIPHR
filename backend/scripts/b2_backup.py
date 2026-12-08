@@ -200,7 +200,8 @@ def run_backup(*, ca_file: str, out_root: str, pg_bin: str, environ: Optional[Di
                 obs = gate.observe(a, manifest)
                 man.update(state=state["status"], tables=obs["tables"], sequences_S0=obs["sequences"],
                            default_guard=obs["default_guard"], insert_inventory=obs["insert_inventory"],
-                           generation=obs["generation"], security=obs["security"], catalog=obs["catalog"])
+                           generation=obs["generation"], security=obs["security"], catalog=obs["catalog"],
+                           platform=gate.platform_inventory(a))
                 captures = _captures(a)
                 stem = os.path.join(out, f"sciphr_public_{stamp}.dump.gpg")
                 man["dump"] = encrypt_stream(

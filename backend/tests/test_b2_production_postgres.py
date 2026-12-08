@@ -43,7 +43,13 @@ class Target:
         return v
 
     def observed(self):
-        return gate.status(ca_file=CA, environ=self.environ, policy=gate.RehearsalPolicy(), code=CODE)
+        out = gate.status(ca_file=CA, environ=self.environ, policy=gate.RehearsalPolicy(), code=CODE)
+        if "baseline" in out:                    # what a backup taken now would hold besides the baseline
+            with self.engine.connect() as c:
+                seen = gate.observe(c, b2s.load_manifest())
+                c.rollback()
+            self.seen = {"security": seen["security"], "catalog": seen["catalog"]}
+        return out
 
     def prepare(self, action="up", **changes):
         self.n += 1
@@ -51,8 +57,8 @@ class Target:
         rec.update(changes)
         return rec, self.files(rec, str(self.n))
 
-    def files(self, rec, tag):
-        return write_files(self.folder, rec, self.private, tag=tag)
+    def files(self, rec, tag, manifest=None):
+        return write_files(self.folder, rec, self.private, tag=tag, manifest={**self.seen, **(manifest or {})})
 
     def run(self, action, kw, confirm=gate.PROJECT_REF, environ=None, ca=CA, state="state"):
         return gate.migrate(action, **kw, ca_file=ca, confirm=lambda: confirm, environ=environ or self.environ,
@@ -350,6 +356,46 @@ def test_backup_tool_records_freeze_only_when_the_checks_pass(db, tmp_path):
                       policy=db.policy, code_check=lambda: CODE)
 
 
+STALE = {
+    "grant": ("GRANT SELECT ON events TO PUBLIC", "catalog_security_sha256"),
+    "index": ("CREATE INDEX zz_events_name ON events (event_name)", "catalog_security_sha256"),
+    "added_and_dropped_column": ("ALTER TABLE fighters ADD COLUMN zz int; ALTER TABLE fighters DROP COLUMN zz",
+                                 "generation"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(STALE))
+def test_a_backup_older_than_a_schema_change_cannot_back_a_new_approval(db, name):
+    old, held = db.observed()["baseline"], db.seen
+    change, field = STALE[name]
+    db.sql(change)
+    rec = record(db.observed(), "up")
+    assert rec["baseline"]["tables"] == old["tables"] and rec["baseline"]["sequences"] == old["sequences"]
+    kw = db.files(rec, name, manifest={**held, "generation": old["generation"],
+                                       "default_guard": old["default_guard"],
+                                       "insert_inventory": old["insert_inventory"]})
+    with pytest.raises(gate.GateRefused, match=f"differs from the backup it cites: .*{field}"):
+        db.run("up", kw)
+    assert db.state() == "LEGACY"
+
+
+def test_platform_inventory_sees_schemas_event_triggers_and_references(db):
+    db.sql("CREATE SCHEMA auth; CREATE TABLE auth.users (id int); "
+           "CREATE FUNCTION auth.noop() RETURNS event_trigger LANGUAGE plpgsql AS 'BEGIN END'; "
+           "CREATE EVENT TRIGGER zz_watch ON ddl_command_end WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION auth.noop()")
+    with db.engine.connect() as c:
+        before = gate.platform_inventory(c)
+        c.rollback()
+    assert "relation users" in before["schemas"]["auth"][1] and "schemas:auth" not in before["references"]
+    assert gate.deviation(before, "event_triggers", "zz_watch")["fires_on_migration"] is True
+    db.sql("CREATE FUNCTION public.zz_reads() RETURNS bigint LANGUAGE plpgsql AS "
+           "'BEGIN RETURN (SELECT count(*) FROM auth.users); END'")
+    with db.engine.connect() as c:
+        after = gate.platform_inventory(c)
+        c.rollback()
+    assert after["references"]["schemas:auth"] == ["routine public.zz_reads()"]
+
+
 @pytest.fixture
 def supabase_like(db):
     """Public roles with no grants, closed function default, and rows the predictor can use."""
@@ -368,28 +414,66 @@ def supabase_like(db):
             c.execute(text(f"DROP ROLE {role}"))
 
 
-@pytest.mark.skipif(not PG_BIN or os.name != "nt", reason="needs SCIPHR_TEST_PG_BIN (Windows: DPAPI)")
-def test_real_backup_and_restore_acceptance_authorise_a_migration(supabase_like, tmp_path):
+def _backup_and_check(db, root, exceptions_file):
     from scripts import b2_backup as bk
     from scripts import b2_restore_check as rc
-    from tests.b2_production_helpers import sign
-    db = supabase_like
     db.engine.dispose()
-    out = bk.run_backup(ca_file=CA, out_root=str(tmp_path / "backups"), pg_bin=PG_BIN, environ=db.environ,
+    out = bk.run_backup(ca_file=CA, out_root=str(root), pg_bin=PG_BIN, environ=db.environ,
                         policy=db.policy, freeze=True, code_check=lambda: CODE)
-    report = rc.run_check(backup_dir=out, pg_bin=PG_BIN, code_check=lambda: CODE)
-    assert report["accepted"] is True, (report["checks"], report["security_differences"])
-    assert report["checks"][gate.SKIPPABLE_CHECK] is True and report["plaintext_copy_deleted"] is True
+    report = rc.run_check(backup_dir=out, pg_bin=PG_BIN, code_check=lambda: CODE, exceptions_file=exceptions_file)
+    return out, report
 
+
+def _approve(db, tmp_path, out, action, approval_id):
+    from tests.b2_production_helpers import sign
     manifest_path, report_path = os.path.join(out, "manifest.json"), os.path.join(out, "restore_report.json")
     with open(manifest_path, encoding="utf-8") as fh:
         man = json.load(fh)
-    rec = record(db.observed(), "up", "end-to-end-0001")
+    rec = record(db.observed(), action, approval_id)
     rec["approved_at"] = iso(0)
     rec["evidence"] = {"backup_manifest_sha256": gate._sha_file(manifest_path),
                        "rehearsal_report_sha256": gate._sha_file(report_path)}
-    path = tmp_path / "approval.json"
+    path = tmp_path / f"{approval_id}.json"
     path.write_text(json.dumps(rec), encoding="utf-8")
-    kw = {"approval_path": str(path), "signature_path": sign(path, db.private), "manifest_path": manifest_path,
-          "report_path": report_path, "dump_path": os.path.join(out, man["dump"]["file"])}
-    assert db.run("up", kw)["after"] == "APPLIED"
+    return {"approval_path": str(path), "signature_path": sign(path, db.private), "manifest_path": manifest_path,
+            "report_path": report_path, "dump_path": os.path.join(out, man["dump"]["file"])}
+
+
+@pytest.mark.skipif(not PG_BIN or os.name != "nt", reason="needs SCIPHR_TEST_PG_BIN (Windows: DPAPI)")
+def test_real_backup_and_restore_acceptance_authorise_up_and_down(supabase_like, tmp_path):
+    db = supabase_like
+    # platform-like objects: a recreatable extension, a schema and an event trigger that are not restorable,
+    # and a dropped column so that attribute numbers have a gap once the migration is applied
+    db.sql("CREATE SCHEMA extensions; CREATE EXTENSION pgcrypto SCHEMA extensions; "
+           "CREATE SCHEMA auth; CREATE TABLE auth.users (id int); "
+           "CREATE FUNCTION auth.noop() RETURNS event_trigger LANGUAGE plpgsql AS 'BEGIN END'; "
+           "CREATE EVENT TRIGGER zz_watch ON ddl_command_end EXECUTE FUNCTION auth.noop(); "
+           "ALTER TABLE fighters ADD COLUMN zz int; ALTER TABLE fighters DROP COLUMN zz")
+    empty = tmp_path / "none.json"
+    empty.write_text(json.dumps({"schema": gate.EXCEPTIONS_SCHEMA, "exceptions": []}))
+
+    out, report = _backup_and_check(db, tmp_path / "first", str(empty))
+    deviations = {d["id"]: d for d in report["platform_deviations"]}
+    assert set(deviations) == {"schemas:auth", "event_triggers:zz_watch"}, deviations      # pgcrypto was recreated
+    assert report["accepted"] is False
+    assert [k for k, v in report["checks"].items() if v is not True] == ["platform_deviations_covered"], report["checks"]
+    with pytest.raises(gate.GateRefused, match="acceptance failed: platform_deviations_covered"):
+        db.run("up", _approve(db, tmp_path, out, "up", "unexcepted-0001"))
+    assert db.state() == "LEGACY"
+
+    excepted = tmp_path / "exceptions.json"
+    excepted.write_text(json.dumps({"schema": gate.EXCEPTIONS_SCHEMA, "exceptions": [
+        {"id": d["id"], "sha256": d["sha256"], "reason": "test", "verification": "test", "approved_by": "test",
+         "acknowledges_migration_ddl": True} for d in deviations.values()]}))
+    db.policy.exceptions_file = str(excepted)
+    out, report = _backup_and_check(db, tmp_path / "second", str(excepted))
+    assert report["accepted"] is True, (report["checks"], report["security_differences"])
+    assert report["checks"][gate.SKIPPABLE_CHECK] is True and report["plaintext_copy_deleted"] is True
+    assert db.run("up", _approve(db, tmp_path, out, "up", "end-to-end-0001"))["after"] == "APPLIED"
+
+    # the pre-migration backup is stale for a rollback
+    with pytest.raises(gate.GateRefused, match="backup of the APPLIED schema"):
+        db.run("down", _approve(db, tmp_path, out, "down", "stale-down-0001"))
+    after, report = _backup_and_check(db, tmp_path / "applied", str(excepted))
+    assert report["accepted"] is True, (report["checks"], report["security_differences"])
+    assert db.run("down", _approve(db, tmp_path, after, "down", "end-to-end-down-01"))["after"] == "LEGACY"

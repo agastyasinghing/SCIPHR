@@ -45,15 +45,20 @@ ENV_VAR = "SCIPHR_PRODUCTION_DATABASE_URL"
 PROJECT_REF = "crhhtpqdkpulcbnhdrbm"
 MIGRATION_COMMIT = "3ad00f3c0fd75aaf35e873d6d21f391b25472266"
 RECORD_SCHEMA = "sciphr-b2-approval-2"
-BACKUP_SCHEMA = "sciphr-b2-backup-2"
-RESTORE_SCHEMA = "sciphr-b2-restore-1"
+BACKUP_SCHEMA = "sciphr-b2-backup-3"
+RESTORE_SCHEMA = "sciphr-b2-restore-2"
+EXCEPTIONS_SCHEMA = "sciphr-b2-restore-exceptions-1"
+BASELINE_FIELDS = ("tables", "sequences", "catalog_security_sha256", "generation", "default_guard", "insert_inventory")
+# command tags the migration SQL issues; an event trigger on any of them fires during up or down
+MIGRATION_TAGS = {"ALTER TABLE", "COMMENT", "CREATE INDEX", "DROP INDEX"}
 SIGNATURE_NAMESPACE = "sciphr-b2-approval"
 FREEZE_CHECKS = ("no_write_transactions", "no_other_sessions_for_role", "public_roles_cannot_write",
                  "write_counters_unchanged", "sequences_unchanged", "tables_unchanged")
 RESTORE_CHECKS = ("dump_hash_verified", "counts_and_digests_equal", "sequences_S2_equal_S0", "next_ids_beyond_max",
                   "security_state_equal", "default_guard_equal", "insert_gate_equal", "app_smoke_legacy",
                   "app_smoke_applied", "public_roles_refused", "default_acl_public_roles_get_nothing",
-                  "migration_cycle_preserves_data", "down_refuses_populated_data", "write_path_one_row_expected_id")
+                  "migration_cycle_preserves_data", "down_refuses_populated_data", "platform_deviations_covered",
+                  "write_path_one_row_expected_id")
 SKIPPABLE_CHECK = "write_path_one_row_expected_id"          # plan §3.6: may be recorded as "skipped"
 APPROVAL_TYPES = {"up": "H12-8", "down": "H12-R"}
 STATES = {"up": ("LEGACY", "APPLIED"), "down": ("APPLIED", "LEGACY")}
@@ -61,6 +66,7 @@ BACKEND = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 REPO = os.path.dirname(BACKEND)
 SQL_DIR = os.path.join(BACKEND, "db", "b2_production")
 SIGNERS_FILE = os.path.join(SQL_DIR, "allowed_signers")
+EXCEPTIONS_FILE = os.path.join(SQL_DIR, "restore_exceptions.json")
 SSH_KEYGEN = (r"C:\Windows\System32\OpenSSH\ssh-keygen.exe", r"C:\Program Files\Git\usr\bin\ssh-keygen.exe",
               "/usr/bin/ssh-keygen")
 CODE_PATHS = ("backend/scripts/b2_production.py", "backend/scripts/b2_backup.py",
@@ -101,6 +107,7 @@ class ProductionPolicy:
     name = "production"
     allow_rehearsal_backup = False
     signers_file = SIGNERS_FILE                       # committed; covered by the code identity check
+    exceptions_file = EXCEPTIONS_FILE                 # likewise
 
     def check_url(self, u: URL) -> str:
         """Return the connection type, or refuse."""
@@ -130,9 +137,11 @@ class RehearsalPolicy(ProductionPolicy):
     name = "rehearsal"
     allow_rehearsal_backup = True
 
-    def __init__(self, signers_file: Optional[str] = None):
+    def __init__(self, signers_file: Optional[str] = None, exceptions_file: Optional[str] = None):
         if signers_file:
             self.signers_file = signers_file
+        if exceptions_file:
+            self.exceptions_file = exceptions_file
 
     def check_url(self, u: URL) -> str:
         bare = u.set(query={})
@@ -290,6 +299,71 @@ def _evidence_json(path: str, label: str, expected_sha: str, schema: str) -> Dic
     return data
 
 
+# --------------------------------------------------------------------------- #
+# Platform deviations of a restored copy                                      #
+# --------------------------------------------------------------------------- #
+
+def load_exceptions(path: str) -> Dict[str, Dict[str, Any]]:
+    try:
+        data = json.loads(read_bytes(path, "restore exceptions file").decode("utf-8"))
+        if data["schema"] != EXCEPTIONS_SCHEMA:
+            raise ValueError("schema")
+        out = {e["id"]: e for e in data["exceptions"]}
+        if len(out) != len(data["exceptions"]):
+            raise ValueError("duplicate id")
+    except (ValueError, KeyError, TypeError):
+        raise GateRefused("restore exceptions file is malformed") from None
+    return out
+
+
+def deviation(platform: Dict[str, Any], kind: str, name: str) -> Dict[str, Any]:
+    """One platform item the restored copy does not reproduce, described from the SOURCE inventory."""
+    ident, item = f"{kind}:{name}", platform[kind][name]
+    fires = False
+    if kind == "event_triggers":
+        event, enabled, tags = item[0], item[1], item[2]
+        fires = enabled != "D" and event != "login" and (tags is None or bool(MIGRATION_TAGS & set(tags)))
+    return {"id": ident, "kind": kind, "name": name, "sha256": _sha_json([ident, item]),
+            "referenced_by_public": platform["references"].get(ident, []), "fires_on_migration": fires}
+
+
+def exception_problem(dev: Dict[str, Any], exceptions: Dict[str, Dict[str, Any]]) -> Optional[str]:
+    """None only if a documented exception covers exactly this definition and nothing rules it out."""
+    if dev["kind"] == "server":
+        return "a different server major version cannot be excepted"
+    if dev["referenced_by_public"]:
+        return "objects in schema public refer to it"
+    entry = exceptions.get(dev["id"])
+    if entry is None:
+        return "no documented exception"
+    if entry.get("sha256") != dev["sha256"]:
+        return "the exception was written for a different definition"
+    if not all(str(entry.get(k) or "").strip() for k in ("reason", "verification", "approved_by")):
+        return "the exception lacks reason, verification or approved_by"
+    if dev["fires_on_migration"] and entry.get("acknowledges_migration_ddl") is not True:
+        return "it fires on migration DDL and the exception does not acknowledge that"
+    return None
+
+
+def check_deviations(man: Dict[str, Any], rep: Dict[str, Any], exceptions_file: str) -> None:
+    """Attributes are recomputed from the manifest, never taken from the report."""
+    platform, listed = man["platform"], rep["platform_deviations"]
+    exceptions = load_exceptions(exceptions_file)
+    seen = set()
+    for entry in listed:
+        dev = deviation(platform, entry["kind"], entry["name"])
+        if dev["sha256"] != entry["sha256"]:
+            raise GateRefused(f"restore report misdescribes {dev['id']}")
+        problem = exception_problem(dev, exceptions)
+        if problem:
+            raise GateRefused(f"restore deviation {dev['id']} is not excepted: {problem}")
+        seen.add(dev["id"])
+    # event triggers are never reproduced, so a report that omits one is incomplete
+    omitted = sorted(n for n in platform["event_triggers"] if f"event_triggers:{n}" not in seen)
+    if omitted:
+        raise GateRefused(f"restore report omits event triggers: {', '.join(omitted)}")
+
+
 def check_evidence(rec: Dict[str, Any], action: str, manifest_path: str, report_path: str, dump_path: str,
                    policy, code: Dict[str, str]) -> None:
     """Bind the approval to one encrypted dump, its snapshot and sequence checks, and an explicit
@@ -332,14 +406,21 @@ def check_evidence(rec: Dict[str, Any], action: str, manifest_path: str, report_
         failed = sorted(k for k, v in results.items() if not (v is True or (k == SKIPPABLE_CHECK and v == "skipped")))
         need(not failed, f"restore acceptance failed: {', '.join(failed)}")
         need(rep["accepted"] is True, "restore report does not record acceptance")
+        check_deviations(man, rep, policy.exceptions_file)
 
         start, end = _when(man["start_utc"], "backup start"), _when(man["end_utc"], "backup end")
         restored, approved = _when(rep["completed_utc"], "restore completion"), _when(rec["approved_at"], "approved_at")
         need(start <= end <= restored <= approved, "order must be: backup, then restore acceptance, then approval")
-        if action == "up":
-            need(man["state"] == "LEGACY", "an 'up' needs a backup of the LEGACY schema")
-            need(man["tables"] == rec["baseline"]["tables"] and man["sequences_S0"] == rec["baseline"]["sequences"],
-                 "approved baseline differs from the backup it cites (counts, digests or sequences)")
+        # The backup must be of the very state being approved.  A rollback therefore needs a backup
+        # taken after the migration; the pre-migration one is stale (catalog and generation moved on).
+        need(man["state"] == STATES[action][0] == rec["baseline"]["state"],
+             f"'{action}' needs a backup of the {STATES[action][0]} schema")
+        backed_up = {"tables": man["tables"], "sequences": man["sequences_S0"],
+                     "catalog_security_sha256": _sha_json({"security": man["security"], "catalog": man["catalog"]}),
+                     "generation": man["generation"], "default_guard": man["default_guard"],
+                     "insert_inventory": man["insert_inventory"]}
+        stale = [k for k in BASELINE_FIELDS if _canon(backed_up[k]) != rec["baseline"][k]]
+        need(not stale, f"approved baseline differs from the backup it cites: {', '.join(stale)}")
     except (KeyError, TypeError) as exc:
         raise GateRefused(f"evidence record incomplete ({type(exc).__name__}: {exc})") from None
 
@@ -512,6 +593,78 @@ def observe(conn, manifest: Dict[str, Any]) -> Dict[str, Any]:
     return {"tables": tables, "sequences": sequences, "default_guard": guard, "insert_inventory": inventory,
             "generation": generation, "security": security, "catalog": catalog,
             "catalog_security_sha256": _sha_json({"security": security, "catalog": catalog})}
+
+
+_USER_SCHEMA = "n.nspname !~ '^pg_' AND n.nspname NOT IN ('information_schema', 'public')"
+_MEMBER = "EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = '{cat}'::regclass AND d.objid = {oid} AND d.deptype = 'e')"
+PLATFORM_SQL = {
+    "extensions": "SELECT e.extname, json_build_array(e.extversion, n.nspname) FROM pg_extension e "
+                  "JOIN pg_namespace n ON n.oid = e.extnamespace",
+    # a schema is described by its owner and the objects in it that no extension owns
+    "schemas": "SELECT n.nspname, json_build_array(pg_get_userbyid(n.nspowner), ARRAY("
+               "SELECT 'relation ' || c.relname FROM pg_class c WHERE c.relnamespace = n.oid AND c.relkind <> 'i' AND NOT "
+               + _MEMBER.format(cat="pg_class", oid="c.oid") +
+               " UNION ALL SELECT 'routine ' || p.oid::regprocedure::text FROM pg_proc p WHERE p.pronamespace = n.oid AND NOT "
+               + _MEMBER.format(cat="pg_proc", oid="p.oid") + " ORDER BY 1)) FROM pg_namespace n WHERE " + _USER_SCHEMA,
+    "event_triggers": "SELECT evtname, json_build_array(evtevent, evtenabled::text, evttags, evtfoid::regprocedure::text, "
+                      "md5(pg_get_functiondef(evtfoid))) FROM pg_event_trigger",
+    "publications": "SELECT pubname, json_build_array(puballtables, pubinsert, pubupdate, pubdelete, pubtruncate) "
+                    "FROM pg_publication",
+    # setting values are hashed: some platforms keep secrets in them
+    "database_settings": "SELECT coalesce(r.rolname, '-') || ':' || split_part(c, '=', 1), md5(c) FROM pg_db_role_setting s "
+                         "LEFT JOIN pg_roles r ON r.oid = s.setrole CROSS JOIN unnest(s.setconfig) c "
+                         "WHERE s.setdatabase = (SELECT oid FROM pg_database WHERE datname = current_database())",
+    "role_settings": "SELECT r.rolname || ':' || split_part(c, '=', 1), md5(c) FROM pg_db_role_setting s "
+                     "JOIN pg_roles r ON r.oid = s.setrole CROSS JOIN unnest(s.setconfig) c WHERE s.setdatabase = 0",
+    "default_acl": "SELECT pg_get_userbyid(defaclrole) || ':' || defaclnamespace::regnamespace::text || ':' || defaclobjtype::text, "
+                   "(SELECT json_agg(a::text ORDER BY a::text) FROM unnest(defaclacl) a) FROM pg_default_acl "
+                   "WHERE defaclnamespace NOT IN (0, 'public'::regnamespace)",
+    "database": "SELECT 'locale', json_build_array(pg_encoding_to_char(encoding), datcollate, datctype) FROM pg_database "
+                "WHERE datname = current_database()",
+    "server": "SELECT 'major', current_setting('server_version_num')::int / 10000",
+}
+# everything in public whose TEXT could name something outside it (function bodies are not in pg_depend)
+PUBLIC_TEXT_SQL = (
+    "SELECT 'routine ' || p.oid::regprocedure::text, pg_get_functiondef(p.oid) FROM pg_proc p "
+    "WHERE p.pronamespace = 'public'::regnamespace AND p.prokind IN ('f', 'p') AND NOT " + _MEMBER.format(cat="pg_proc", oid="p.oid") +
+    " UNION ALL SELECT 'view ' || c.relname, pg_get_viewdef(c.oid) FROM pg_class c "
+    "WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('v', 'm')"
+    " UNION ALL SELECT 'default ' || d.adrelid::regclass::text, pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d "
+    "JOIN pg_class c ON c.oid = d.adrelid WHERE c.relnamespace = 'public'::regnamespace"
+    " UNION ALL SELECT 'constraint ' || conname, pg_get_constraintdef(oid) FROM pg_constraint "
+    "WHERE connamespace = 'public'::regnamespace"
+    " UNION ALL SELECT 'index ' || indexname, indexdef FROM pg_indexes WHERE schemaname = 'public'"
+    " UNION ALL SELECT 'trigger ' || t.tgname, pg_get_triggerdef(t.oid) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
+    "WHERE c.relnamespace = 'public'::regnamespace AND NOT t.tgisinternal"
+    " UNION ALL SELECT 'policy ' || policyname, coalesce(qual, '') || ' ' || coalesce(with_check, '') FROM pg_policies "
+    "WHERE schemaname = 'public'")
+EXTENSION_ROUTINES_SQL = (
+    "SELECT DISTINCT e.extname, p.proname FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid "
+    "JOIN pg_proc p ON p.oid = d.objid WHERE d.classid = 'pg_proc'::regclass AND d.refclassid = 'pg_extension'::regclass "
+    "AND d.deptype = 'e'")
+
+
+def platform_inventory(conn) -> Dict[str, Any]:
+    """What exists outside schema public, and what in public names it.  SELECT only."""
+    sp = conn.begin_nested()
+    try:
+        conn.execute(text("SET LOCAL search_path = pg_catalog"))
+        out: Dict[str, Any] = {kind: dict(_query(conn, sql)["rows"]) for kind, sql in PLATFORM_SQL.items()}
+        texts = _query(conn, PUBLIC_TEXT_SQL)["rows"]
+        routines = _query(conn, EXTENSION_ROUTINES_SQL)["rows"]
+    finally:
+        sp.rollback()
+    patterns = {f"schemas:{s}": rf'(?<![\w."])"?{re.escape(s)}"?\.' for s in out["schemas"]}
+    for ext in out["extensions"]:
+        names = [re.escape(name) for owner, name in routines if owner == ext]
+        if names and ext != "plpgsql":
+            patterns[f"extensions:{ext}"] = rf'\b(?:{"|".join(names)})\s*\('
+    out["references"] = {}
+    for ident, pattern in patterns.items():
+        hits = sorted({label for label, body in texts if re.search(pattern, body or "", re.I)})
+        if hits:
+            out["references"][ident] = hits
+    return out
 
 
 def identity(conn) -> Dict[str, Any]:
