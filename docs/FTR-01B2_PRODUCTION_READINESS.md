@@ -1,4 +1,4 @@
-# FTR-01B2-2P — Production Readiness Plan (revision R5)
+# FTR-01B2-2P — Production Readiness Plan (revision R6)
 
 **Mode:** planning only. Nothing here has been applied to production. Supabase was not contacted and no credentials were read.
 **Base checkpoint:** `ftr-01b2-2-additive-schema` @ `3ad00f3c0fd75aaf35e873d6d21f391b25472266` (B2-2 local migration approved; not reopened here).
@@ -7,6 +7,7 @@
 **R3:** addresses the review of `038eb7f` (1 P2): every sequence comparison covers the complete canonical record (§4.4), not only `last_value` and `is_called`.
 **R4:** addresses the review of `7b58ec5` (1 P2): T6 also verifies what the `predictions_log.id` default actually computes (§3.6, default guard).
 **R5:** addresses the review of `3781622` (1 P2): T6 is refused before the request if an insert trigger or rule could change what the insert does (§3.6, insert-behaviour gate).
+**R6:** simplifies that gate: no exceptions for custom triggers or rules. If T6 cannot safely run it is skipped and recorded as incomplete.
 
 **Labels**
 
@@ -367,13 +368,14 @@ BEGIN TRANSACTION READ ONLY;
 SET LOCAL search_path = pg_catalog;
 SET LOCAL quote_all_identifiers = off;
 WITH target AS (
-  SELECT c.oid, c.relkind, c.relispartition, c.relhassubclass, c.relowner
+  SELECT c.oid, c.relkind, c.relispartition, c.relowner,
+         EXISTS (SELECT 1 FROM pg_inherits h WHERE h.inhparent = c.oid) AS has_children
   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
   WHERE n.nspname = 'public' AND c.relname = 'predictions_log'
 ), items AS (
   SELECT 'table' AS kind, t.oid AS object_oid, 'public.predictions_log' AS name, NULL::text AS enabled,
          NULL::text AS timing, NULL::text AS level, false AS builtin_fk_check,
-         format('relkind=%s partition=%s children=%s owner=%s', t.relkind, t.relispartition, t.relhassubclass,
+         format('relkind=%s partition=%s children=%s owner=%s', t.relkind, t.relispartition, t.has_children,
                 pg_get_userbyid(t.relowner)) AS definition,
          NULL::oid AS function_oid, NULL::text AS function_identity, NULL::text AS function_owner,
          NULL::boolean AS security_definer, NULL::text AS function_settings, NULL::text AS function_language,
@@ -423,21 +425,22 @@ How to read it:
 - Every row carries `gate_clean`, `blocking_count`, `replication_role` and the `fingerprint` of the whole inventory. **No rows, an error, or no `table` row: stop.**
 - `fires` follows PostgreSQL: enabled `A` always; `O` unless the mode is `replica`; `R` only in `replica`; `D` never. Disabled objects are listed (so a later change alters the fingerprint) but do not block. Update, delete and truncate objects are not listed.
 - The only tolerated internal trigger is the built-in foreign-key insert check of a constraint on this table (`predictions_log` has two foreign keys, **SOURCE**). Any other internal trigger blocks.
-- The mode must be `origin`. Also review `SELECT * FROM pg_db_role_setting` for the runtime role and database, and the deployed connection options.
+- The table must be ordinary and nonpartitioned (not itself a partition) with no child tables, and the mode must be `origin`. Also review `SELECT * FROM pg_db_role_setting` for the runtime role and database, and the deployed connection options.
 
-**Policy — fail closed.**
-- **Preferred:** `gate_clean = true`. No active insert trigger or rule other than the foreign-key checks.
-- Otherwise **stop**, unless every `blocking` row has been reviewed and approved as a named exception. An exception records the object's identity, definition, function definition and attributes, what it does, why it is acceptable, who approved it, and evidence from an **isolated restored database with equivalent security settings** that one `/predict` yields exactly one `predictions_log` row with the expected id and **no unapproved side effect** (compare every table, every sequence, and any external effect the code can have).
-- An object that redirects, suppresses or duplicates the insert, or changes the id, **cannot** be an exception.
-- With an exception, T6 requires the set of `blocking` rows to equal the approved set exactly and the fingerprint to equal the approved one.
-- **Presence in a baseline proves nothing.** Two identical captures show that nothing changed, not that it is safe.
-- Never drop or disable a production object to make this pass; that would be a separate reviewed and approved change.
+**Policy — fail closed, no exceptions.** T6 may run only with `gate_clean = true`, which requires all of:
+- an ordinary, nonpartitioned table with no child tables;
+- `session_replication_role = origin`;
+- no firing insert trigger or rewrite rule other than PostgreSQL's built-in foreign-key insert checks, identified as above.
 
-**Before approving H12-5a:** capture the complete output, review every `blocking` row, and attach the output, fingerprint and any exception records to that one request's approval.
+Anything else refuses T6. No review or approval overrides this, whatever the object does. Never drop or disable a production object to make it pass.
 
-**Immediately before each `POST /predict`:** re-run the gate and the sequence record and default guard. Require the same fingerprint, `replication_role` and definitions, and no additional blocking row. **Any difference or unverifiable result: stop before the request. No automatic retries.** Run the gate again after the request; a changed fingerprint makes the T6 result untrusted.
+**If T6 cannot safely run** (this gate, the sequence preconditions, the default guard or any other precondition fails or cannot be verified): **skip it**, send no request, and record `T6 SKIPPED — prediction write path not validated` with the reason. A skip is not a pass: that validation stays **incomplete** wherever T6 is listed, and the approver of the step concerned sees it as such. A skip does not by itself block the read-only checks or other read-only work.
 
-**Limits.** The window must exclude other DDL, function changes and writers: the check and the request are separate, so a change made between them is not prevented (the post-request run only detects one that is still there). The fingerprint covers the trigger function itself, not functions, tables or settings it reads, nor the binary behind a C function, which is why an exception needs the isolated test and review of everything it calls. Defaults of other columns, check constraints, index expressions and RLS policies can also run code during an insert; this gate does not inspect them (see §5.1 and I9).
+**Before approving H12-5a:** capture the complete output with `gate_clean = true` and attach it, with its fingerprint, to that one request's approval.
+
+**Immediately before each `POST /predict`:** re-run the gate and the sequence record and default guard. Require `gate_clean = true` and the same fingerprint. **Any difference or unverifiable result: do not send the request. No automatic retries.** Run the gate again after the request; a changed fingerprint makes the T6 result untrusted.
+
+**Limits.** The window must exclude other DDL, function changes and writers: the check and the request are separate, so a change made between them is not prevented (the post-request run only detects one that is still there). Defaults of other columns, check constraints, index expressions and RLS policies can also run code during an insert; this gate does not inspect them (see §5.1 and I9).
 
 **T6 — one request, one approval, one row.** `/predict` is the only endpoint that writes to the database (**SOURCE**; `/predict/simple` does not log).
 1. Preconditions: explicit approval for this one request; **no other client can reach `/predict`** (use a non-publicly-routed instance of the same build and runtime configuration, or blocked ingress; **UNVERIFIED** how the host provides this); no other writer. Without this, "exactly one row" cannot be shown.
@@ -658,13 +661,13 @@ If `--no-owner` is unavoidable (for example a role cannot be created), ownership
 - [ ] Equivalent security behaviour: same owners, ACLs, column ACLs, policies, memberships as captured.
 - [ ] Backend started with the **actual runtime role name and attributes** against the copy.
 - [ ] The §3.6 default guard returns `direct_nextval = true` on the copy, with `default_expression` equal to the manifest (OIDs are not compared across databases).
-- [ ] The §3.6 insert-behaviour gate, run on the copy with the runtime role, matches production's capture in verdict, replication mode and every non-built-in definition (OIDs, internal trigger names and the fingerprint differ between databases). Every exception is exercised here before it can be approved.
+- [ ] The §3.6 insert-behaviour gate, run on the copy with the runtime role, matches production's capture in verdict, replication mode and every non-built-in definition (OIDs, internal trigger names and the fingerprint differ between databases).
 - [ ] T1, T2, T3, T5 (`GET`) and T4 (direct SQL) pass; counts, digests and the canonical sequence record unchanged afterwards.
 - [ ] `anon` and `authenticated` are refused for reads, writes, TRUNCATE and sequence use; a role without a policy sees no rows.
 - [ ] A table and a function created by the owner give public roles nothing (default ACL test).
 - [ ] `b2_schema status` → `LEGACY`; `up`, `down`, `up` succeed with unchanged digests and canonical sequence record; T1–T5 pass after `up`.
 - [ ] With one B2 value populated on the copy, `down` refuses and changes nothing; with it cleared, `down` succeeds.
-- [ ] Last: one T6-style `/predict` with a `fight_id` (a write to the disposable copy) (after the §3.6 sequence preconditions, default guard and insert-behaviour gate) inserts exactly one row with the expected generated id.
+- [ ] Last: one T6-style `/predict` with a `fight_id` (a write to the disposable copy) (after the §3.6 sequence preconditions, default guard and insert-behaviour gate) inserts exactly one row with the expected generated id. If those checks refuse, skip it and record the write path as not validated (§3.6).
 
 The local runner accepts the copy because it is loopback and disposable-named. Do not run `b2_schema_rehearsal` on it (that harness builds synthetic data). Delete the copy and unencrypted dumps afterwards. Store retained dumps encrypted, outside Git, in two places.
 
@@ -691,7 +694,7 @@ Order of preference: (a) `down` through the gate, only if the B2 objects are at 
 | Evidence | Backup manifest SHA-256; restore rehearsal report SHA-256 |
 | Baseline | Row counts, legacy digests, the complete canonical sequence record (§4.4), for `down` the B2 populated-row counts (must be zero), and a hash of the catalog plus security state (columns, constraints, indexes, dependencies, owners, ACLs, policies) |
 | Prediction id default | §3.6 default-guard result: `default_expression`, `sequence_oid`, `direct_nextval = true` |
-| Prediction insert behaviour | §3.6 gate output and fingerprint, replication mode, and any exception records |
+| Prediction insert behaviour | §3.6 gate output (`gate_clean = true`) and fingerprint, replication mode; only for a T6 request |
 | Authority | Approver, approval time, expiry, one-time identifier |
 
 ### 6.2 Behaviour
@@ -735,17 +738,17 @@ H12 is "authority to run writes against Supabase (backup first)" (B2-A §12). **
 | H12-3a | 3 | Stage replacement role, grants, policies (path B) | Write | §3.2 results; local rehearsal |
 | H12-3b | 3 | Revoke, enable RLS, default ACLs | Write | Register; path A entry or path B step 3 passed; §2.2 record |
 | H12-4 | 4 | Change `DATABASE_URL`, restart | Config | New role verified |
-| H12-5a | 5 or 9 | Exactly **one** `POST /predict` with a `fight_id` (T6); one approval per request, no retry | **Write** | No other client can reach `/predict`; §3.6 sequence preconditions met (increment 1, cache 1, owner, association, approved record); default guard true, with its `default_expression` and `sequence_oid` recorded in this approval and re-run immediately before the request; insert-behaviour gate captured with the runtime configuration, every blocking row reviewed (none preferred), its fingerprint and any exception records attached, and re-run immediately before the request; a window with no other DDL, function change or writer; before-values recorded; keep-or-delete decision |
+| H12-5a | 5 or 9 | Exactly **one** `POST /predict` with a `fight_id` (T6); one approval per request, no retry | **Write** | No other client can reach `/predict`; §3.6 sequence preconditions met (increment 1, cache 1, owner, association, approved record); default guard true, with its `default_expression` and `sequence_oid` recorded in this approval and re-run immediately before the request; insert-behaviour gate captured with the runtime configuration with `gate_clean = true` (no exceptions), its fingerprint attached, and re-run immediately before the request; a window with no other DDL, function change or writer; before-values recorded; keep-or-delete decision |
 | H12-5b | 5 | Delete a test row; rotate keys (each separately) | Write / config | Reason |
 | H12-5c | 5 | Declare public access contained | No | Register fully resolved and verified |
 | H12-6a | 6 | Write freeze: suspend API and jobs, drain sessions; T6 is the only later exception | Config | Window |
 | H12-6b | 6 | Take the dump and captures | No (reads production data) | Storage and handling plan |
 | — | 7 | Gate implementation and independent review | Code only | Separate ticket |
 | H12-8 | 8 | Apply `up` once, in the recorded window | Write | §5.4 passed on the dump being referenced; complete sequence record equal at S0–S3; approval record (§6.1) |
-| H12-9 | 9 | Accept result and lift the freeze | Config | Gate record; state `APPLIED`; digests equal; complete sequence record equal at S4, S5 and S6; T1–T5; then T6 under its own H12-5a; then the final record (only the one-step change of §4.4) and digests (excluding the T6 row) |
+| H12-9 | 9 | Accept result and lift the freeze | Config | Gate record; state `APPLIED`; digests equal; complete sequence record equal at S4, S5 and S6; T1–T5; then T6 under its own H12-5a, with the final record (only the one-step change of §4.4) and digests (excluding the T6 row); or, if T6 is skipped, `T6 SKIPPED — prediction write path not validated` recorded and the final record and digests unchanged |
 | H12-R | any | `down` (data-free only, §6.3), restore, or other recovery | Write | Reason; B2 population counts; comment capture (§9); backup. Populated B2 data needs a separately reviewed procedure, not this approval |
 
-Window for phases 6–9: freeze → baseline and dump from one snapshot → restore and verify that dump → approve → `up` → T1–T5 and comparisons with public traffic still blocked → T6 (own approval) → final comparisons → unfreeze. If the freeze cannot span the restore rehearsal, rehearse the procedure earlier, then repeat dump and verification inside the window; the gate rejects any drift.
+Window for phases 6–9: freeze → baseline and dump from one snapshot → restore and verify that dump → approve → `up` → T1–T5 and comparisons with public traffic still blocked → T6 (own approval) or recorded skip → final comparisons → unfreeze. If the freeze cannot span the restore rehearsal, rehearse the procedure earlier, then repeat dump and verification inside the window; the gate rejects any drift.
 
 **Backfill (B2-3 onward)** needs new decisions and approvals, including final H1 and H2. **Consumer switching** stays under H13.
 
@@ -787,7 +790,7 @@ WHERE l.relation IN ('public.fighters'::regclass, 'public.fights'::regclass);
 
 Expected from `models.py` (**SOURCE**): `fighters` — primary key, unique index `ix_fighters_name`; `fights` — primary key, `uq_fight (r_name, b_name, date)`, `ix_fights_r_name`, `ix_fights_b_name`, `ix_fights_date`. Foreign keys: `event_fights → events`; `predictions_log → events, event_fights`; `odds_history → event_fights`; `narrative_outcomes → predictions_log`.
 
-**Insert behaviour on `predictions_log`:** also run the §3.6 insert-behaviour gate with the deployed runtime configuration, early, so that any trigger or rule can be reviewed long before a T6 is requested. Include `SELECT * FROM pg_db_role_setting;` and `SELECT rulename, definition FROM pg_rules WHERE schemaname = 'public';`.
+**Insert behaviour on `predictions_log`:** also run the §3.6 insert-behaviour gate with the deployed runtime configuration, early, so that it is known long in advance whether T6 can run. Include `SELECT * FROM pg_db_role_setting;` and `SELECT rulename, definition FROM pg_rules WHERE schemaname = 'public';`.
 
 **Ready only if:** public access contained (H12-5c); server major version 17; legacy names, types and nullability match the manifest (`latest_features` may be `json` or `jsonb`); no B2 name in use; no unexplained trigger, event trigger, view or publication on the two tables; no invalid index or long transaction; migration role owns both tables; counts equal the baseline; §5.4 passed; gate reviewed.
 
@@ -915,13 +918,27 @@ The gate is the §3.6 query, run as a non-owner runtime role. Inserts ran on dis
 | G. Disabled trigger or rule; update/delete objects only | true (disabled trigger listed) | — |
 | G. Replica-only trigger: `origin` mode / runtime role set to `replica` | true / false | — |
 | G. Always-enabled trigger; user constraint trigger | false | — |
-| H. Benign trigger, exercised on a restored copy | false until reviewed | same definitions as source; expected id; only row-count change was `predictions_log` +1 |
+| H. Benign trigger, exercised on a restored copy | false | same definitions as source; expected id; only row-count change was `predictions_log` +1 |
 | I. Unsafe trigger present in both of two captures | false; identical fingerprints | — |
 | `predictions_log` absent | no rows returned (stop) | — |
 
-H compared row counts only (not row contents, other sequences or external effects), on the same cluster, and used a direct insert rather than `/predict`. It does not by itself satisfy the §3.6 exception evidence.
+H compared row counts only (not row contents, other sequences or external effects), on the same cluster, and used a direct insert rather than `/predict`. R6 removed the exception procedure that H was meant to support; such a trigger now simply refuses T6.
 
 **Not run:** the gate through a pooler; partitioned or inherited tables; a C-language trigger; concurrent DDL between check and request; the production gate; anything on Supabase.
+
+### R6 checks (one disposable 17.12 cluster, synthetic data)
+One change to the R5 query: child tables are now read from `pg_inherits`. `relhassubclass` stayed set after the only child was dropped, so the gate went on refusing.
+
+| Case | `gate_clean` |
+|---|---|
+| Ordinary table, only the two built-in foreign-key checks | true |
+| Harmless custom trigger; harmless insert rule | false |
+| The same trigger disabled | true |
+| Mode `replica`; mode `local` (no custom objects) | false |
+| Table with a child / child dropped | false / true |
+| Partitioned parent; table that is a partition; view; table absent | false (absent: no rows) |
+
+**Not run:** the skip procedure itself (a written step, no code); a pooler; a C-language or non-foreign-key internal trigger; anything on Supabase.
 
 ## 12. Open human decisions and unverified prerequisites
 
