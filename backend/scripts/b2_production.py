@@ -5,19 +5,23 @@ Behaviour follows docs/FTR-01B2_PRODUCTION_READINESS.md (commit 8283498) §6, wi
 read-only checks of §3.6 and §4.2 taken verbatim into ``db/b2_production/``.
 
     python -m scripts.b2_production status --ca CA.pem [--template record.json]
-    python -m scripts.b2_production up|down --ca CA.pem --approval record.json \
-        --backup-manifest manifest.json --rehearsal-report report.md
+    python -m scripts.b2_production up|down --ca CA.pem --approval record.json --signature record.json.sig \
+        --backup-manifest manifest.json --dump sciphr_public_*.dump.gpg --restore-report restore_report.json
 
-The default action is read-only ``status``.  ``up``/``down`` need an unexpired, single-use
-approval record that matches the live target exactly, and the operator must type the
-project reference.  There is no data-loss override of any kind.
+The default action is read-only ``status``.  ``up``/``down`` need an unexpired approval record
+SIGNED by a key listed in ``db/b2_production/allowed_signers`` (the private key is kept off the
+runner host), matching the live target exactly, plus the typed project reference.  Evidence is
+the encrypted dump, its manifest from ``scripts.b2_backup`` and the acceptance report from
+``scripts.b2_restore_check``.  There is no data-loss override of any kind.
 
 The target comes only from ``SCIPHR_PRODUCTION_DATABASE_URL``.  ``scripts/b2_schema.py``
 (local, disposable databases only) is reused but not modified or relaxed.
 
-LIMITS.  An approval record is a file: this program checks it against reality but cannot
-authenticate who wrote it.  "Single use" is a ledger on this machine.  Table locks do not
-hold sequences; S4/S5 detect drift, the write freeze prevents it.
+LIMITS.  The signature authenticates the approver, not the truth of the evidence: a well-formed
+manifest and report could be fabricated on the runner host, so the approver must check what they
+sign.  Whoever holds the database password and this machine can bypass any client-side program.
+Replay is stopped by the server's column numbering, which a migration advances permanently (a
+point-in-time restore to before it would undo that).  Table locks do not hold sequences.
 """
 
 from __future__ import annotations
@@ -40,13 +44,27 @@ from scripts import b2_schema as b2s
 ENV_VAR = "SCIPHR_PRODUCTION_DATABASE_URL"
 PROJECT_REF = "crhhtpqdkpulcbnhdrbm"
 MIGRATION_COMMIT = "3ad00f3c0fd75aaf35e873d6d21f391b25472266"
-RECORD_SCHEMA = "sciphr-b2-approval-1"
+RECORD_SCHEMA = "sciphr-b2-approval-2"
+BACKUP_SCHEMA = "sciphr-b2-backup-2"
+RESTORE_SCHEMA = "sciphr-b2-restore-1"
+SIGNATURE_NAMESPACE = "sciphr-b2-approval"
+FREEZE_CHECKS = ("no_write_transactions", "no_other_sessions_for_role", "public_roles_cannot_write",
+                 "write_counters_unchanged", "sequences_unchanged", "tables_unchanged")
+RESTORE_CHECKS = ("dump_hash_verified", "counts_and_digests_equal", "sequences_S2_equal_S0", "next_ids_beyond_max",
+                  "security_state_equal", "default_guard_equal", "insert_gate_equal", "app_smoke_legacy",
+                  "app_smoke_applied", "public_roles_refused", "default_acl_public_roles_get_nothing",
+                  "migration_cycle_preserves_data", "down_refuses_populated_data", "write_path_one_row_expected_id")
+SKIPPABLE_CHECK = "write_path_one_row_expected_id"          # plan §3.6: may be recorded as "skipped"
 APPROVAL_TYPES = {"up": "H12-8", "down": "H12-R"}
 STATES = {"up": ("LEGACY", "APPLIED"), "down": ("APPLIED", "LEGACY")}
 BACKEND = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 REPO = os.path.dirname(BACKEND)
 SQL_DIR = os.path.join(BACKEND, "db", "b2_production")
-CODE_PATHS = ("backend/scripts/b2_production.py", "backend/scripts/b2_schema.py",
+SIGNERS_FILE = os.path.join(SQL_DIR, "allowed_signers")
+SSH_KEYGEN = (r"C:\Windows\System32\OpenSSH\ssh-keygen.exe", r"C:\Program Files\Git\usr\bin\ssh-keygen.exe",
+              "/usr/bin/ssh-keygen")
+CODE_PATHS = ("backend/scripts/b2_production.py", "backend/scripts/b2_backup.py",
+              "backend/scripts/b2_restore_check.py", "backend/scripts/b2_schema.py",
               "backend/db/b2_migration", "backend/db/b2_production")
 MIGRATION_PATHS = ("backend/scripts/b2_schema.py", "backend/db/b2_migration")
 OTHER_TABLES = ("events", "event_fights", "predictions_log", "odds_history", "narrative_outcomes")
@@ -61,7 +79,7 @@ RECORD_KEYS = {
     "code": {"migration_commit", "gate_commit", "manifest_version", "up_sha256", "down_sha256"},
     "evidence": {"backup_manifest_sha256", "rehearsal_report_sha256"},
     "baseline": {"state", "tables", "sequences", "catalog_security_sha256", "default_guard",
-                 "insert_inventory", "b2_rows"},
+                 "insert_inventory", "b2_rows", "generation"},
 }
 
 
@@ -82,6 +100,7 @@ class ProductionPolicy:
 
     name = "production"
     allow_rehearsal_backup = False
+    signers_file = SIGNERS_FILE                       # committed; covered by the code identity check
 
     def check_url(self, u: URL) -> str:
         """Return the connection type, or refuse."""
@@ -110,6 +129,10 @@ class RehearsalPolicy(ProductionPolicy):
 
     name = "rehearsal"
     allow_rehearsal_backup = True
+
+    def __init__(self, signers_file: Optional[str] = None):
+        if signers_file:
+            self.signers_file = signers_file
 
     def check_url(self, u: URL) -> str:
         bare = u.set(query={})
@@ -179,11 +202,38 @@ def code_identity() -> Dict[str, str]:
 # Approval record and evidence files (all checked BEFORE connecting)          #
 # --------------------------------------------------------------------------- #
 
-def load_record(path: str) -> Dict[str, Any]:
+def read_bytes(path: str, label: str) -> bytes:
     try:
-        with open(path, encoding="utf-8") as fh:
-            rec = json.load(fh)
-    except (OSError, ValueError) as exc:
+        with open(path, "rb") as fh:
+            return fh.read()
+    except (OSError, TypeError) as exc:
+        raise GateRefused(f"{label} unreadable ({type(exc).__name__})") from None
+
+
+def verify_signature(body: bytes, signature_path: str, signer: str, signers_file: str) -> None:
+    """The approval authority: an SSH signature over exactly these bytes by ``signer``."""
+    lines = read_bytes(signers_file, "allowed signers file").decode("utf-8", "replace").splitlines()
+    if not [ln for ln in lines if ln.strip() and not ln.lstrip().startswith("#")]:
+        raise GateRefused("no approval authority key is configured (allowed_signers is empty)")
+    if not signature_path or not os.path.isfile(signature_path):
+        raise GateRefused("approval is not signed (signature file not found)")
+    if not re.fullmatch(r"[A-Za-z0-9._@+-]{3,128}", signer or ""):
+        raise GateRefused("approver is blank or not a valid signer name")
+    tool = next((p for p in SSH_KEYGEN if os.path.isfile(p)), None)
+    if tool is None:
+        raise GateRefused("ssh-keygen not found; the signature cannot be verified")
+    done = subprocess.run([tool, "-Y", "verify", "-f", signers_file, "-I", signer, "-n", SIGNATURE_NAMESPACE,
+                           "-s", signature_path], input=body, capture_output=True)
+    if done.returncode != 0:
+        raise GateRefused("approval signature does not verify for this approver and this record")
+
+
+def parse_record(body: bytes) -> Dict[str, Any]:
+    try:
+        rec = json.loads(body.decode("utf-8"))
+        if not isinstance(rec, dict):
+            raise ValueError("not an object")
+    except ValueError as exc:
         raise GateRefused(f"approval record unreadable ({type(exc).__name__})") from None
     for section, keys in RECORD_KEYS.items():
         part = rec if not section else rec.get(section)
@@ -227,26 +277,71 @@ def check_record(rec: Dict[str, Any], action: str, code: Dict[str, str], now: dt
         raise GateRefused("'down' approval must record zero populated B2 rows")
 
 
-def check_evidence(rec: Dict[str, Any], action: str, manifest_path: str, report_path: str, policy) -> None:
-    for label, path, key in (("backup manifest", manifest_path, "backup_manifest_sha256"),
-                             ("rehearsal report", report_path, "rehearsal_report_sha256")):
-        if not path or not os.path.isfile(path):
-            raise GateRefused(f"{label} file not found")
-        if _sha_file(path) != rec["evidence"][key]:
-            raise GateRefused(f"{label} does not match the approved SHA-256")
+def _evidence_json(path: str, label: str, expected_sha: str, schema: str) -> Dict[str, Any]:
+    body = read_bytes(path, label)
+    if hashlib.sha256(body).hexdigest() != expected_sha:
+        raise GateRefused(f"{label} does not match the approved SHA-256")
     try:
-        with open(manifest_path, encoding="utf-8") as fh:
-            man = json.load(fh)
-        project, label = man["project"], str(man.get("label", ""))
-        tables, sequences = man["tables"], man["sequences_S0"]
-    except (OSError, ValueError, KeyError) as exc:
-        raise GateRefused(f"backup manifest unreadable ({type(exc).__name__})") from None
-    if project != PROJECT_REF:
-        raise GateRefused("backup manifest is for a different project")
-    if label.upper().startswith("REHEARSAL") and not policy.allow_rehearsal_backup:
-        raise GateRefused("backup manifest is a rehearsal without a write freeze, not a migration baseline")
-    if action == "up" and (tables != rec["baseline"]["tables"] or sequences != rec["baseline"]["sequences"]):
-        raise GateRefused("approved baseline differs from the backup it cites (counts, digests or sequences)")
+        data = json.loads(body.decode("utf-8"))
+    except ValueError:
+        raise GateRefused(f"{label} is not a structured record") from None
+    if not isinstance(data, dict) or data.get("schema") != schema:
+        raise GateRefused(f"{label} is not a {schema} record")
+    return data
+
+
+def check_evidence(rec: Dict[str, Any], action: str, manifest_path: str, report_path: str, dump_path: str,
+                   policy, code: Dict[str, str]) -> None:
+    """Bind the approval to one encrypted dump, its snapshot and sequence checks, and an explicit
+    restore acceptance of that same dump."""
+    man = _evidence_json(manifest_path, "backup manifest", rec["evidence"]["backup_manifest_sha256"], BACKUP_SCHEMA)
+    rep = _evidence_json(report_path, "restore report", rec["evidence"]["rehearsal_report_sha256"], RESTORE_SCHEMA)
+    if not dump_path or not os.path.isfile(dump_path):
+        raise GateRefused("encrypted dump file not found")
+
+    def need(ok: bool, why: str) -> None:
+        if not ok:
+            raise GateRefused(why)
+
+    try:
+        dump = man["dump"]
+        need(man["project"] == PROJECT_REF, "backup manifest is for a different project")
+        need(man["database"] == rec["database"], "backup was taken from a different database")
+        need(man["tool_commit"] == code["gate_commit"], "backup was made by different code")
+        need(re.fullmatch(r"[0-9A-F]{8}-[0-9A-F]{8}-[0-9]+", str(man["snapshot_id"])) is not None,
+             "backup has no exported snapshot id")
+        need(os.path.getsize(dump_path) == dump["bytes_encrypted"] and _sha_file(dump_path) == dump["sha256_encrypted"],
+             "dump file is not the one the manifest describes")
+        need(bool(man["sequences_S0"]["rows"]) and man["sequences_S0"] == man["sequences_S1"],
+             "sequence state changed during the backup (S0/S1)")
+        need(len(man["tables"]) == 7 and man["tables"] == man["tables_after_dump"], "tables changed during the backup")
+        if not (man["mode"] == "rehearsal" and policy.allow_rehearsal_backup):
+            need(man["mode"] == "freeze", "backup is a rehearsal without a write freeze, not a migration baseline")
+            checks = man["freeze_checks"]
+            need(set(checks) == set(FREEZE_CHECKS) and all(v is True for v in checks.values()),
+                 "write freeze checks are missing or failed")
+
+        need(rep["manifest_sha256"] == rec["evidence"]["backup_manifest_sha256"], "restore report is for another manifest")
+        need(rep["dump_sha256_plain"] == dump["sha256_plain"] and rep["dump_sha256_encrypted"] == dump["sha256_encrypted"],
+             "restore report is for another dump")
+        need(rep["tool_commit"] == code["gate_commit"], "restore check was run by different code")
+        need(rep["sequences_S2"] == man["sequences_S0"], "restored sequences differ from the backup (S2)")
+        need(rep["tables_restored"] == man["tables"], "restored counts or digests differ from the backup")
+        results = rep["checks"]
+        need(set(results) == set(RESTORE_CHECKS), "restore report does not list every acceptance check")
+        failed = sorted(k for k, v in results.items() if not (v is True or (k == SKIPPABLE_CHECK and v == "skipped")))
+        need(not failed, f"restore acceptance failed: {', '.join(failed)}")
+        need(rep["accepted"] is True, "restore report does not record acceptance")
+
+        start, end = _when(man["start_utc"], "backup start"), _when(man["end_utc"], "backup end")
+        restored, approved = _when(rep["completed_utc"], "restore completion"), _when(rec["approved_at"], "approved_at")
+        need(start <= end <= restored <= approved, "order must be: backup, then restore acceptance, then approval")
+        if action == "up":
+            need(man["state"] == "LEGACY", "an 'up' needs a backup of the LEGACY schema")
+            need(man["tables"] == rec["baseline"]["tables"] and man["sequences_S0"] == rec["baseline"]["sequences"],
+                 "approved baseline differs from the backup it cites (counts, digests or sequences)")
+    except (KeyError, TypeError) as exc:
+        raise GateRefused(f"evidence record incomplete ({type(exc).__name__}: {exc})") from None
 
 
 def claim_approval(approval_id: str, state_dir: str) -> str:
@@ -374,6 +469,13 @@ CATALOG_SQL = {
 }
 
 
+# Highest column number ever used, dropped ones included.  A migration advances it for good, so an
+# approval bound to it cannot be replayed from any machine, even after 'down' restores the schema.
+GENERATION_SQL = ("SELECT c.relname, max(a.attnum)::int FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid "
+                  "WHERE c.oid IN ('public.fighters'::regclass, 'public.fights'::regclass) AND a.attnum > 0 "
+                  "GROUP BY 1 ORDER BY 1")
+
+
 def observe(conn, manifest: Dict[str, Any]) -> Dict[str, Any]:
     """Everything the approval is compared with.  Settings changed for reading are rolled back
     to the savepoint, so the migration SQL runs with the session's own settings."""
@@ -390,6 +492,7 @@ def observe(conn, manifest: Dict[str, Any]) -> Dict[str, Any]:
         sequences = _query(conn, _sql("sequence_record.sql")[0])
         guard_res = _query(conn, _sql("default_guard.sql")[0])
         gate_res = _query(conn, _sql("insert_gate.sql")[0])
+        generation = dict(_query(conn, GENERATION_SQL)["rows"])
         security = {k: _query(conn, v.format(not_own=_NOT_OWN.format(own=own)))["rows"] for k, v in SECURITY_SQL.items()}
         catalog = {k: _query(conn, v)["rows"] for k, v in CATALOG_SQL.items()}
     finally:
@@ -407,7 +510,8 @@ def observe(conn, manifest: Dict[str, Any]) -> Dict[str, Any]:
     skip = {"replication_role", "fires", "blocking", "blocking_count", "gate_clean", "fingerprint"}
     inventory = [{k: v for k, v in zip(gate_res["columns"], row) if k not in skip} for row in gate_res["rows"]]
     return {"tables": tables, "sequences": sequences, "default_guard": guard, "insert_inventory": inventory,
-            "security": security, "catalog_security_sha256": _sha_json({"security": security, "catalog": catalog})}
+            "generation": generation, "security": security, "catalog": catalog,
+            "catalog_security_sha256": _sha_json({"security": security, "catalog": catalog})}
 
 
 def identity(conn) -> Dict[str, Any]:
@@ -427,7 +531,8 @@ def identity(conn) -> Dict[str, Any]:
 
 def _compare(rec: Dict[str, Any], obs: Dict[str, Any]) -> None:
     base = rec["baseline"]
-    drift = [k for k in ("catalog_security_sha256", "tables", "sequences", "default_guard", "insert_inventory")
+    drift = [k for k in ("generation", "catalog_security_sha256", "tables", "sequences", "default_guard",
+                         "insert_inventory")
              if _canon(obs[k]) != base[k]]
     if drift:
         raise GateRefused(f"live database differs from the approved baseline: {', '.join(drift)}")
@@ -464,6 +569,7 @@ def status(*, ca_file: str, environ: Optional[Dict[str, str]] = None, policy=Non
         out["code"] = code
     if obs:
         obs.pop("security")
+        obs.pop("catalog")
         out["baseline"] = {"state": state["status"], "b2_rows": b2_rows, **obs}
     return out
 
@@ -480,9 +586,10 @@ def template(observed: Dict[str, Any], action: str) -> Dict[str, Any]:
             "baseline": observed["baseline"]}
 
 
-def migrate(action: str, *, approval_path: str, manifest_path: str, report_path: str, ca_file: str,
-            confirm: Callable[[], str], environ: Optional[Dict[str, str]] = None, policy=None,
-            state_dir: str = STATE_DIR, code_check: Callable[[], Dict[str, str]] = code_identity) -> Dict[str, Any]:
+def migrate(action: str, *, approval_path: str, signature_path: str, manifest_path: str, report_path: str,
+            dump_path: str, ca_file: str, confirm: Callable[[], str], environ: Optional[Dict[str, str]] = None,
+            policy=None, state_dir: str = STATE_DIR,
+            code_check: Callable[[], Dict[str, str]] = code_identity) -> Dict[str, Any]:
     if action not in STATES:
         raise GateRefused("unknown action")
     environ = dict(os.environ) if environ is None else environ
@@ -490,11 +597,14 @@ def migrate(action: str, *, approval_path: str, manifest_path: str, report_path:
     log: Dict[str, Any] = {"action": action, "policy": policy.name, "started": _now().isoformat(), "outcome": "refused"}
     try:
         # ---- before connecting
-        rec = load_record(approval_path)
+        body = read_bytes(approval_path, "approval record")
+        rec = parse_record(body)
         log["approval_id"] = str(rec["approval_id"])[:64]
+        verify_signature(body, signature_path, str(rec["approver"]), policy.signers_file)
+        log["approver"] = rec["approver"]
         code = code_check()
         check_record(rec, action, code, _now())
-        check_evidence(rec, action, manifest_path, report_path, policy)
+        check_evidence(rec, action, manifest_path, report_path, dump_path, policy, code)
         engine, endpoint = build_engine(environ, ca_file, policy)
         if endpoint != rec["endpoint"]:
             raise GateRefused(f"endpoint differs from the approval "
@@ -503,35 +613,67 @@ def migrate(action: str, *, approval_path: str, manifest_path: str, report_path:
         sql = b2s.load_sql(action, manifest)
         if (confirm() or "").strip() != PROJECT_REF:
             raise GateRefused("project reference was not typed correctly")
-        log.update(endpoint=endpoint, code=code)
+        log.update(endpoint=endpoint, code=code, record_sha256=hashlib.sha256(body).hexdigest())
         try:
             result = _apply(engine, action, rec, manifest, sql, policy, state_dir, log)
         finally:
-            engine.dispose()
-        log["outcome"] = "committed"
-        return result
+            _quietly(engine.dispose)
     except CommitUnknown:
         log["outcome"] = "COMMIT OUTCOME UNKNOWN - run status"
+        _finish_log(log, state_dir)
         raise
-    except Exception as exc:
+    except BaseException as exc:
         log["reason"] = str(exc)[:500] if isinstance(exc, b2s.MigrationError) else type(exc).__name__
+        _finish_log(log, state_dir)
         raise
-    finally:
-        log["finished"] = _now().isoformat()
+    # ---- COMMITTED.  Nothing from here on may turn this into a reported failure.
+    log["outcome"] = "committed"
+    problem = _finish_log(log, state_dir)
+    if problem:
+        result["audit_warning"] = (f"THE MIGRATION COMMITTED, but its final audit record could not be written "
+                                   f"({problem}). The 'committing' record precedes it; run status to confirm.")
+    return result
+
+
+def _quietly(call) -> None:
+    try:
+        call()
+    except Exception:                                          # noqa: BLE001
+        pass
+
+
+def _say(message: str, stream=None) -> None:
+    try:
+        print(message, file=stream or sys.stdout, flush=True)
+    except Exception:                                          # noqa: BLE001  (closed pipe, encoding)
+        pass
+
+
+def _finish_log(log: Dict[str, Any], state_dir: str) -> Optional[str]:
+    """Best effort; never raises.  Returns the failure type if the record could not be written."""
+    log["finished"] = _now().isoformat()
+    try:
         _write_log(log, state_dir)
+        return None
+    except Exception as exc:                                   # noqa: BLE001
+        _say(f"AUDIT RECORD NOT WRITTEN ({type(exc).__name__}): {json.dumps(_canon(log))[:4000]}", sys.stderr)
+        return type(exc).__name__
 
 
 def _write_log(log: Dict[str, Any], state_dir: str) -> None:
     folder = os.path.join(state_dir, "records")
     os.makedirs(folder, exist_ok=True)
-    name = _now().strftime("%Y%m%dT%H%M%S%fZ") + f"_{log['action']}.json"
+    name = _now().strftime("%Y%m%dT%H%M%S%fZ") + f"_{log['action']}_{os.urandom(3).hex()}.json"
     with open(os.path.join(folder, name), "x", encoding="utf-8") as fh:
         json.dump(_canon(log), fh, indent=2)
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 def _apply(engine, action, rec, manifest, sql, policy, state_dir, log) -> Dict[str, Any]:
     before_state, after_state = STATES[action]
-    with connect(engine) as conn:
+    conn = connect(engine)
+    try:
         tx = conn.begin()                                     # one connection, one transaction
         try:
             verify_connection(conn, engine, policy)
@@ -590,6 +732,8 @@ def _apply(engine, action, rec, manifest, sql, policy, state_dir, log) -> Dict[s
             in_time("before commit")
             log["after"] = {"state": after["status"], "tables": post["tables"], "sequences": post["sequences"],
                             "catalog_security_sha256": post["catalog_security_sha256"]}
+            # no audit trail, no migration: this record must be on disk before COMMIT is sent
+            _write_log({**log, "outcome": "committing - confirm with status", "finished": _now().isoformat()}, state_dir)
         except BaseException:
             tx.rollback()
             raise
@@ -597,6 +741,8 @@ def _apply(engine, action, rec, manifest, sql, policy, state_dir, log) -> Dict[s
             tx.commit()                                                                  # 7
         except Exception as exc:                               # noqa: BLE001
             raise CommitUnknown(f"commit outcome unknown ({type(exc).__name__}); run status") from None
+    finally:
+        _quietly(conn.close)
     return {"action": action, "before": before_state, "after": after_state, "approval_id": rec["approval_id"],
             "migration": manifest["migration_id"], "version": manifest["version"]}
 
@@ -610,8 +756,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("action", nargs="?", default="status", choices=["status", "up", "down"])
     ap.add_argument("--ca", help="server CA certificate (PEM)")
     ap.add_argument("--approval")
+    ap.add_argument("--signature", help="ssh-keygen -Y signature of the approval record")
     ap.add_argument("--backup-manifest")
-    ap.add_argument("--rehearsal-report")
+    ap.add_argument("--dump", help="the encrypted dump named by the manifest")
+    ap.add_argument("--restore-report")
     ap.add_argument("--template", help="status only: write an approval record with authority fields blank")
     ap.add_argument("--template-action", choices=["up", "down"], default="up")
     args = ap.parse_args(argv)
@@ -631,12 +779,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                 brief["b2_rows"] = out["baseline"]["b2_rows"]
             print(json.dumps(brief, indent=2))
         else:
-            if not (args.approval and args.backup_manifest and args.rehearsal_report):
-                raise GateRefused("writes need --approval, --backup-manifest and --rehearsal-report")
-            out = migrate(args.action, approval_path=args.approval, manifest_path=args.backup_manifest,
-                          report_path=args.rehearsal_report, ca_file=args.ca,
+            needed = (args.approval, args.signature, args.backup_manifest, args.dump, args.restore_report)
+            if not all(needed):
+                raise GateRefused("writes need --approval, --signature, --backup-manifest, --dump and --restore-report")
+            out = migrate(args.action, approval_path=args.approval, signature_path=args.signature,
+                          manifest_path=args.backup_manifest, report_path=args.restore_report, dump_path=args.dump,
+                          ca_file=args.ca,
                           confirm=lambda: input(f"Type the project reference to run '{args.action}' on PRODUCTION: "))
-            print(json.dumps(out, indent=2))
+            _say(json.dumps(out, indent=2))
+            if "audit_warning" in out:
+                _say("WARNING: " + out["audit_warning"], sys.stderr)
         return 0
     except CommitUnknown as exc:
         print(f"UNKNOWN: {exc}", file=sys.stderr)

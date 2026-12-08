@@ -9,9 +9,19 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from scripts import b2_production as gate  # noqa: E402
-from tests.b2_production_helpers import CODE, FAKE_OBSERVED, iso, record, write_files  # noqa: E402
+from tests.b2_production_helpers import (CODE, FAKE_OBSERVED, SIGNER, iso, make_key, record, sign,  # noqa: E402
+                                         write_files)
 
 REF = gate.PROJECT_REF
+
+@pytest.fixture(scope="module")
+def keys(tmp_path_factory):
+    folder = tmp_path_factory.mktemp("keys")
+    private, signers = make_key(folder, "approver")
+    other, _ = make_key(folder, "stranger")
+    return {"private": private, "signers": signers, "other": other}
+
+
 DIRECT = f"postgresql://postgres:pw@db.{REF}.supabase.co:5432/postgres"
 POOLER = f"postgresql://postgres.{REF}:pw@aws-1-us-west-2.pooler.supabase.com:5432/postgres"
 
@@ -117,7 +127,7 @@ def test_down_record_with_populated_rows_is_refused_and_no_override_field_exists
         p = tmp_path / "r.json"
         p.write_text(json.dumps(bad))
         with pytest.raises(gate.GateRefused, match="unknown"):
-            gate.load_record(str(p))
+            gate.parse_record(p.read_bytes())
 
 
 def test_missing_field_and_unreadable_record_are_refused(tmp_path):
@@ -126,32 +136,126 @@ def test_missing_field_and_unreadable_record_are_refused(tmp_path):
     p = tmp_path / "r.json"
     p.write_text(json.dumps(rec))
     with pytest.raises(gate.GateRefused, match="missing"):
-        gate.load_record(str(p))
-    p.write_text("{")
-    with pytest.raises(gate.GateRefused, match="unreadable"):
-        gate.load_record(str(p))
+        gate.parse_record(p.read_bytes())
+    for junk in (b"{", b"[1]", b"\xff"):
+        with pytest.raises(gate.GateRefused, match="unreadable"):
+            gate.parse_record(junk)
 
 
-def test_evidence_must_match_hashes_baseline_and_not_be_a_rehearsal(tmp_path):
+def _check(rec, kw, policy=None, code=CODE, action="up"):
+    gate.check_evidence(rec, action, kw["manifest_path"], kw["report_path"], kw["dump_path"],
+                        policy or gate.ProductionPolicy(), code)
+
+
+def _verify(kw, keys, signer=SIGNER, signers=None, signature=None):
+    with open(kw["approval_path"], "rb") as fh:
+        body = fh.read()
+    gate.verify_signature(body, signature or kw["signature_path"], signer, signers or keys["signers"])
+
+
+def test_only_the_configured_key_can_authorise(tmp_path, keys):
+    kw = write_files(tmp_path, _good(), keys["private"])
+    _verify(kw, keys)
+    with pytest.raises(gate.GateRefused, match="not signed"):
+        _verify(kw, keys, signature=str(tmp_path / "none.sig"))
+    with pytest.raises(gate.GateRefused, match="does not verify"):
+        _verify(kw, keys, signer="someone@else")
+    path = kw["approval_path"]
+    sign(path, keys["other"])                                            # a key that is not listed
+    with pytest.raises(gate.GateRefused, match="does not verify"):
+        _verify(kw, keys)
+    sign(path, keys["private"], namespace="file")                        # signed for another purpose
+    with pytest.raises(gate.GateRefused, match="does not verify"):
+        _verify(kw, keys)
+    sign(path, keys["private"])
+    with open(path, "ab") as fh:                                         # edited after signing
+        fh.write(b" ")
+    with pytest.raises(gate.GateRefused, match="does not verify"):
+        _verify(kw, keys)
+    (tmp_path / "forged.sig").write_text("-----BEGIN SSH SIGNATURE-----\nZm9yZ2Vk\n-----END SSH SIGNATURE-----\n")
+    with pytest.raises(gate.GateRefused, match="does not verify"):
+        _verify(kw, keys, signature=str(tmp_path / "forged.sig"))
+
+
+def test_committed_signers_file_is_empty_so_every_production_write_is_refused(tmp_path, keys):
+    assert gate.ProductionPolicy().signers_file == gate.SIGNERS_FILE
+    kw = write_files(tmp_path, _good(), keys["private"])
+    with pytest.raises(gate.GateRefused, match="no approval authority key"):
+        gate.migrate("up", **kw, ca_file="x", confirm=lambda: REF, environ={gate.ENV_VAR: DIRECT},
+                     state_dir=str(tmp_path / "state"), code_check=lambda: CODE)
+
+
+def test_complete_evidence_is_accepted_and_a_skipped_write_path_too(tmp_path, keys):
     rec = _good()
-    kw = write_files(tmp_path, rec)
-    policy = gate.ProductionPolicy()
-    gate.check_evidence(rec, "up", kw["manifest_path"], kw["report_path"], policy)
-    with pytest.raises(gate.GateRefused, match="not found"):
-        gate.check_evidence(rec, "up", kw["manifest_path"], str(tmp_path / "none"), policy)
-    (tmp_path / "report_a.md").write_text("changed")
-    with pytest.raises(gate.GateRefused, match="rehearsal report"):
-        gate.check_evidence(rec, "up", kw["manifest_path"], kw["report_path"], policy)
+    _check(rec, write_files(tmp_path, rec, keys["private"]))
+    checks = {n: True for n in gate.RESTORE_CHECKS}
+    checks[gate.SKIPPABLE_CHECK] = "skipped"
+    _check(rec, write_files(tmp_path, rec, keys["private"], tag="s", report={"checks": checks}))
 
-    other = write_files(tmp_path, rec, tag="b")
-    rec["baseline"]["tables"] = {"fights": {"count": 2, "digest": "d"}}
+
+@pytest.mark.parametrize("text", ["rehearsal passed\n", '{"accepted": true}', "[]",
+                                  '{"schema": "sciphr-b2-restore-1", "accepted": true}'])
+def test_a_fabricated_one_line_report_is_refused(tmp_path, keys, text):
+    rec = _good()
+    kw = write_files(tmp_path, rec, keys["private"], report_text=text)
+    with pytest.raises(gate.GateRefused):
+        _check(rec, kw)
+
+
+def _checks(**changes):
+    out = {n: True for n in gate.RESTORE_CHECKS}
+    out.update(changes)
+    return out
+
+
+@pytest.mark.parametrize("override,reason", [
+    ({"report": {"checks": _checks(security_state_equal=False)}}, "acceptance failed: security_state_equal"),
+    ({"report": {"checks": _checks(counts_and_digests_equal="skipped")}}, "acceptance failed"),
+    ({"report": {"checks": _checks(app_smoke_legacy="true")}}, "acceptance failed"),
+    ({"report": {"checks": {"counts_and_digests_equal": True}}}, "every acceptance check"),
+    ({"report": {"accepted": False}}, "does not record acceptance"),
+    ({"report": {"manifest_sha256": "0" * 64}}, "another manifest"),
+    ({"report": {"dump_sha256_plain": "0" * 64}}, "another dump"),
+    ({"report": {"sequences_S2": {"columns": [], "rows": []}}}, "S2"),
+    ({"report": {"tables_restored": {}}}, "restored counts"),
+    ({"report": {"tool_commit": "1" * 40}}, "restore check was run by different code"),
+    ({"report": {"completed_utc": iso(60)}}, "order must be"),
+    ({"manifest": {"tool_commit": "1" * 40}}, "backup was made by different code"),
+    ({"manifest": {"project": "other"}}, "different project"),
+    ({"manifest": {"database": {"name": "postgres", "oid": 6, "system_identifier": None}}}, "different database"),
+    ({"manifest": {"snapshot_id": ""}}, "snapshot"),
+    ({"manifest": {"sequences_S1": {"columns": ["sequence"], "rows": []}}}, "S0/S1"),
+    ({"manifest": {"tables_after_dump": {}}}, "tables changed during"),
+    ({"manifest": {"mode": "rehearsal"}}, "without a write freeze"),
+    ({"manifest": {"freeze_checks": {n: n != "write_counters_unchanged" for n in gate.FREEZE_CHECKS}}}, "freeze checks"),
+    ({"manifest": {"freeze_checks": {}}}, "freeze checks"),
+    ({"manifest": {"state": "APPLIED"}}, "LEGACY"),
+])
+def test_evidence_refusals(tmp_path, keys, override, reason):
+    rec = _good()
+    kw = write_files(tmp_path, rec, keys["private"], **override)
+    with pytest.raises(gate.GateRefused, match=reason):
+        _check(rec, kw)
+
+
+def test_evidence_is_bound_to_the_actual_dump_and_the_approved_hashes(tmp_path, keys):
+    rec = _good()
+    kw = write_files(tmp_path, rec, keys["private"])
+    with pytest.raises(gate.GateRefused, match="dump file not found"):
+        _check(rec, {**kw, "dump_path": str(tmp_path / "none")})
+    with open(kw["dump_path"], "ab") as fh:
+        fh.write(b"x")
+    with pytest.raises(gate.GateRefused, match="not the one the manifest describes"):
+        _check(rec, kw)
+    other = write_files(tmp_path, rec, keys["private"], tag="b")
+    with open(other["report_path"], "a") as fh:
+        fh.write(" ")
+    with pytest.raises(gate.GateRefused, match="approved SHA-256"):
+        _check(rec, other)
+    third = write_files(tmp_path, rec, keys["private"], tag="c")
+    rec["baseline"]["tables"] = {}
     with pytest.raises(gate.GateRefused, match="differs from the backup"):
-        gate.check_evidence(rec, "up", other["manifest_path"], other["report_path"], policy)
-
-    reh = write_files(tmp_path, rec, label="REHEARSAL backup: no freeze", tag="c")
-    with pytest.raises(gate.GateRefused, match="rehearsal without a write freeze"):
-        gate.check_evidence(rec, "up", reh["manifest_path"], reh["report_path"], policy)
-    gate.check_evidence(rec, "up", reh["manifest_path"], reh["report_path"], gate.RehearsalPolicy())
+        _check(rec, third)
 
 
 def test_approval_identifier_is_single_use(tmp_path):
@@ -179,21 +283,58 @@ def test_command_line_defaults_to_status_and_has_no_override(monkeypatch, capsys
     assert gate.main([]) == 1
     assert "is not set" in capsys.readouterr().err
     assert gate.main(["up"]) == 1
-    assert "--approval" in capsys.readouterr().err
+    assert "--signature" in capsys.readouterr().err
     for flag in ("--allow-data-loss", "--force", "--yes", "--policy", "--confirm-project"):
         with pytest.raises(SystemExit):
             gate.main(["down", flag])
 
 
-def test_refusals_are_recorded_without_connection_details(tmp_path):
+def _expired(tmp_path, keys):
     rec = _good()
     rec["expires_at"] = iso(-1)
-    kw = write_files(tmp_path, rec)
-    with pytest.raises(gate.GateRefused):
-        gate.migrate("up", **kw, ca_file="x", confirm=lambda: REF, environ={gate.ENV_VAR: DIRECT},
-                     state_dir=str(tmp_path / "state"), code_check=lambda: CODE)
+    return write_files(tmp_path, rec, keys["private"])
+
+
+def _migrate_expired(tmp_path, keys, kw):
+    gate.migrate("up", **kw, ca_file="x", confirm=lambda: REF, environ={gate.ENV_VAR: DIRECT},
+                 policy=gate.RehearsalPolicy(keys["signers"]), state_dir=str(tmp_path / "state"), code_check=lambda: CODE)
+
+
+def test_refusals_are_recorded_without_connection_details(tmp_path, keys):
+    kw = _expired(tmp_path, keys)
+    with pytest.raises(gate.GateRefused, match="expired"):
+        _migrate_expired(tmp_path, keys, kw)
     logs = list((tmp_path / "state" / "records").iterdir())
     body = logs[0].read_text()
     assert len(logs) == 1 and '"outcome": "refused"' in body and "expired" in body
     assert "pw@" not in body and "supabase.co" not in body
     assert not (tmp_path / "state" / "used").exists()
+
+
+def test_a_failing_log_does_not_hide_a_refusal(tmp_path, keys, monkeypatch, capsys):
+    kw = _expired(tmp_path, keys)
+
+    def broken(*a):
+        raise PermissionError("disk")
+
+    monkeypatch.setattr(gate, "_write_log", broken)
+    with pytest.raises(gate.GateRefused, match="expired"):
+        _migrate_expired(tmp_path, keys, kw)
+    assert "AUDIT RECORD NOT WRITTEN" in capsys.readouterr().err
+
+
+def test_command_line_reports_a_commit_as_success_even_if_output_fails(monkeypatch):
+    monkeypatch.setattr(gate, "migrate", lambda *a, **k: {"after": "APPLIED", "audit_warning": "log failed"})
+    args = ["up", "--approval", "a", "--signature", "s", "--backup-manifest", "m", "--dump", "d", "--restore-report", "r"]
+    assert gate.main(args) == 0
+
+    class Closed:
+        def write(self, *a):
+            raise BrokenPipeError()
+
+        def flush(self):
+            raise BrokenPipeError()
+
+    monkeypatch.setattr(sys, "stdout", Closed())
+    monkeypatch.setattr(sys, "stderr", Closed())
+    assert gate.main(args) == 0

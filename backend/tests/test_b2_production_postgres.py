@@ -4,6 +4,7 @@ FTR-01B2-2R: production gate against REAL, DISPOSABLE, LOCAL PostgreSQL over ver
 Needs SCIPHR_TEST_DATABASE_URL (loopback, superuser) and SCIPHR_TEST_CA_FILE (the CA that
 signed that server's certificate, SAN IP 127.0.0.1).  Skipped otherwise.  Synthetic data.
 """
+import json
 import os
 import sys
 
@@ -16,7 +17,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from scripts import b2_production as gate  # noqa: E402
 from scripts import b2_schema as b2s  # noqa: E402
 from scripts import b2_schema_rehearsal as rh  # noqa: E402
-from tests.b2_production_helpers import CODE, iso, record, write_files  # noqa: E402
+from tests.b2_production_helpers import CODE, iso, make_key, record, write_files  # noqa: E402
 
 CA = os.environ.get("SCIPHR_TEST_CA_FILE")
 pytestmark = pytest.mark.skipif(not (os.environ.get(b2s.ENV_VAR) and CA),
@@ -26,6 +27,8 @@ pytestmark = pytest.mark.skipif(not (os.environ.get(b2s.ENV_VAR) and CA),
 class Target:
     def __init__(self, url, folder):
         self.url, self.folder, self.n = url, folder, 0
+        self.private, signers = make_key(folder)
+        self.policy = gate.RehearsalPolicy(signers)
         self.environ = {gate.ENV_VAR: url}
         self.engine = create_engine(url)
 
@@ -46,11 +49,14 @@ class Target:
         self.n += 1
         rec = record(self.observed(), action, approval_id=f"test-approval-{self.n:04d}")
         rec.update(changes)
-        return rec, write_files(self.folder, rec, tag=str(self.n))
+        return rec, self.files(rec, str(self.n))
 
-    def run(self, action, kw, confirm=gate.PROJECT_REF, environ=None, ca=CA):
+    def files(self, rec, tag):
+        return write_files(self.folder, rec, self.private, tag=tag)
+
+    def run(self, action, kw, confirm=gate.PROJECT_REF, environ=None, ca=CA, state="state"):
         return gate.migrate(action, **kw, ca_file=ca, confirm=lambda: confirm, environ=environ or self.environ,
-                            policy=gate.RehearsalPolicy(), state_dir=str(self.folder / "state"),
+                            policy=self.policy, state_dir=str(self.folder / state),
                             code_check=lambda: CODE)
 
     def state(self):
@@ -92,7 +98,10 @@ def test_up_then_down_succeed_and_preserve_everything(db):
     assert after["b2_rows"] == {"fights": 0, "fighters": 0}
     _, kw = db.prepare("down")
     assert db.run("down", kw)["after"] == "LEGACY" and db.state() == "LEGACY"
-    assert db.observed()["baseline"] == rec["baseline"]
+    restored, original = db.observed()["baseline"], dict(rec["baseline"])
+    # everything returns except the column numbering, which never goes back (that is what stops replay)
+    before, now = original.pop("generation"), restored.pop("generation")
+    assert restored == original and all(now[t] > before[t] for t in ("fighters", "fights"))
 
 
 def test_approval_cannot_be_reused(db):
@@ -149,7 +158,7 @@ def test_any_drift_after_approval_is_refused_before_the_ddl(db, name):
 def test_identity_mismatch_is_refused(db, section, key, value):
     rec, _ = db.prepare("up")
     rec[section][key] = value
-    kw = write_files(db.folder, rec, tag="mismatch")
+    kw = db.files(rec, "mismatch")
     with pytest.raises(gate.GateRefused, match="differs from the approval"):
         db.run("up", kw)
     assert db.state() == "LEGACY"
@@ -239,3 +248,148 @@ def test_unknown_commit_outcome_is_reported_as_unknown(db, monkeypatch):
     monkeypatch.setattr(RootTransaction, "commit", boom)
     with pytest.raises(gate.CommitUnknown):
         db.run("up", kw)
+
+
+def test_approval_cannot_be_replayed_from_another_machine_after_a_rollback(db):
+    first, up = db.prepare("up")
+    db.run("up", up)
+    _, down = db.prepare("down")
+    db.run("down", down)
+    assert db.observed()["baseline"]["catalog_security_sha256"] == first["baseline"]["catalog_security_sha256"]
+    with pytest.raises(gate.GateRefused, match="generation"):
+        db.run("up", up, state="a-different-machine")              # empty ledger
+    assert db.state() == "LEGACY"
+
+
+def _fail_log_when(monkeypatch, predicate):
+    real = gate._write_log
+
+    def fake(log, state_dir):
+        if predicate(log["outcome"]):
+            raise PermissionError("disk full")
+        real(log, state_dir)
+
+    monkeypatch.setattr(gate, "_write_log", fake)
+
+
+def test_log_failure_after_commit_is_still_a_success(db, monkeypatch, capsys):
+    _, kw = db.prepare("up")
+    _fail_log_when(monkeypatch, lambda outcome: outcome == "committed")
+    result = db.run("up", kw)
+    assert result["after"] == "APPLIED" and "COMMITTED" in result["audit_warning"] and db.state() == "APPLIED"
+    assert "AUDIT RECORD NOT WRITTEN" in capsys.readouterr().err
+    bodies = [p.read_text() for p in (db.folder / "state" / "records").iterdir()]
+    assert any("committing - confirm with status" in b for b in bodies)
+
+
+def test_no_audit_record_before_commit_means_no_migration(db, monkeypatch):
+    _, kw = db.prepare("up")
+    _fail_log_when(monkeypatch, lambda outcome: outcome.startswith("committing"))
+    with pytest.raises(PermissionError):
+        db.run("up", kw)
+    assert db.state() == "LEGACY"
+
+
+def test_connection_close_and_dispose_failures_after_commit_are_not_failures(db, monkeypatch):
+    from sqlalchemy.engine import Connection, Engine
+    _, kw = db.prepare("up")
+    real_close = Connection.close
+
+    def close_then_fail(self):
+        real_close(self)
+        raise OSError("reset by peer")
+
+    def dispose_fails(self, *a, **k):
+        raise OSError("reset by peer")
+
+    with monkeypatch.context() as m:
+        m.setattr(Connection, "close", close_then_fail)
+        m.setattr(Engine, "dispose", dispose_fails)
+        assert db.run("up", kw)["after"] == "APPLIED"
+    assert db.state() == "APPLIED"
+
+
+def test_unsigned_or_foreign_signature_changes_nothing(db):
+    rec, kw = db.prepare("up")
+    stranger, _ = make_key(db.folder, "stranger")
+    forged = write_files(db.folder, rec, stranger, tag="forged")
+    with pytest.raises(gate.GateRefused, match="does not verify"):
+        db.run("up", forged)
+    assert db.state() == "LEGACY"
+
+
+PG_BIN = os.environ.get("SCIPHR_TEST_PG_BIN")
+
+
+@pytest.mark.skipif(not PG_BIN or os.name != "nt", reason="needs SCIPHR_TEST_PG_BIN (Windows: DPAPI)")
+def test_backup_tool_records_freeze_only_when_the_checks_pass(db, tmp_path):
+    from scripts import b2_backup as bk
+
+    def run(name, freeze=True):
+        db.engine.dispose()
+        out = bk.run_backup(ca_file=CA, out_root=str(tmp_path / name), pg_bin=PG_BIN, environ=db.environ,
+                            policy=db.policy, freeze=freeze, code_check=lambda: CODE)
+        with open(os.path.join(out, "manifest.json"), encoding="utf-8") as fh:
+            return out, json.load(fh)
+
+    out, man = run("clean")
+    assert man["schema"] == gate.BACKUP_SCHEMA and man["mode"] == "freeze", man["freeze_checks"]
+    assert gate._sha_file(os.path.join(out, man["dump"]["file"])) == man["dump"]["sha256_encrypted"]
+    assert man["tables"] == db.observed()["baseline"]["tables"]
+    assert run("not_asked", freeze=False)[1]["mode"] == "rehearsal"
+    with db.engine.connect() as writer:                               # an open write transaction
+        writer.execute(text("UPDATE fighters SET nickname = nickname"))
+        raw = bk.run_backup(ca_file=CA, out_root=str(tmp_path / "busy"), pg_bin=PG_BIN, environ=db.environ,
+                            policy=db.policy, freeze=True, code_check=lambda: CODE)
+        writer.rollback()
+    with open(os.path.join(raw, "manifest.json"), encoding="utf-8") as fh:
+        busy = json.load(fh)
+    assert busy["mode"] == "rehearsal" and busy["freeze_checks"]["no_write_transactions"] is False
+    with pytest.raises(gate.GateRefused, match="outside the repository"):
+        bk.run_backup(ca_file=CA, out_root=os.path.join(gate.REPO, "x"), pg_bin=PG_BIN, environ=db.environ,
+                      policy=db.policy, code_check=lambda: CODE)
+
+
+@pytest.fixture
+def supabase_like(db):
+    """Public roles with no grants, closed function default, and rows the predictor can use."""
+    made = []
+    with db.engine.begin() as c:
+        for role in ("anon", "authenticated"):
+            if not c.execute(text("SELECT 1 FROM pg_roles WHERE rolname = :r"), {"r": role}).first():
+                c.execute(text(f"CREATE ROLE {role} NOLOGIN"))
+                made.append(role)
+        c.execute(text("ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC"))
+        c.execute(text("UPDATE fighters SET latest_features = (latest_features::jsonb - 'nested')::json "
+                       "WHERE jsonb_typeof(latest_features::jsonb) = 'object'"))
+    yield db
+    with db.engine.begin() as c:
+        for role in made:
+            c.execute(text(f"DROP ROLE {role}"))
+
+
+@pytest.mark.skipif(not PG_BIN or os.name != "nt", reason="needs SCIPHR_TEST_PG_BIN (Windows: DPAPI)")
+def test_real_backup_and_restore_acceptance_authorise_a_migration(supabase_like, tmp_path):
+    from scripts import b2_backup as bk
+    from scripts import b2_restore_check as rc
+    from tests.b2_production_helpers import sign
+    db = supabase_like
+    db.engine.dispose()
+    out = bk.run_backup(ca_file=CA, out_root=str(tmp_path / "backups"), pg_bin=PG_BIN, environ=db.environ,
+                        policy=db.policy, freeze=True, code_check=lambda: CODE)
+    report = rc.run_check(backup_dir=out, pg_bin=PG_BIN, code_check=lambda: CODE)
+    assert report["accepted"] is True, (report["checks"], report["security_differences"])
+    assert report["checks"][gate.SKIPPABLE_CHECK] is True and report["plaintext_copy_deleted"] is True
+
+    manifest_path, report_path = os.path.join(out, "manifest.json"), os.path.join(out, "restore_report.json")
+    with open(manifest_path, encoding="utf-8") as fh:
+        man = json.load(fh)
+    rec = record(db.observed(), "up", "end-to-end-0001")
+    rec["approved_at"] = iso(0)
+    rec["evidence"] = {"backup_manifest_sha256": gate._sha_file(manifest_path),
+                       "rehearsal_report_sha256": gate._sha_file(report_path)}
+    path = tmp_path / "approval.json"
+    path.write_text(json.dumps(rec), encoding="utf-8")
+    kw = {"approval_path": str(path), "signature_path": sign(path, db.private), "manifest_path": manifest_path,
+          "report_path": report_path, "dump_path": os.path.join(out, man["dump"]["file"])}
+    assert db.run("up", kw)["after"] == "APPLIED"

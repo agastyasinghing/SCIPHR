@@ -1,0 +1,7 @@
+# Approval authority for scripts/b2_production.py (ssh-keygen "allowed signers" format).
+# EMPTY ON PURPOSE: every production write is refused until the approver's PUBLIC key is committed here.
+# Create the key on a device that is NOT the migration host; never copy the private key to it.
+#   ssh-keygen -t ed25519 -f sciphr_h12            (or -t ed25519-sk with a hardware security key)
+# Add one line:   you@example.com namespaces="sciphr-b2-approval" ssh-ed25519 AAAA...
+# Sign a record on that device, then bring back only the .sig file:
+#   ssh-keygen -Y sign -n sciphr-b2-approval -f sciphr_h12 record.json
