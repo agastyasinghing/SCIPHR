@@ -1,4 +1,282 @@
 {
   "schema": "sciphr-b2-restore-exceptions-1",
-  "exceptions": []
+  "exceptions": [
+    {
+      "id": "database:locale",
+      "sha256": "3320a7b209f100bb96ff0c7c3b735c334774678405d42082c536da1f0167ac4a",
+      "reason": "Stock Windows PostgreSQL cannot reproduce production en_US.UTF-8 collation. B2 creates two new text btree indexes, initially on NULL values; index behavior with populated values in production locale was not reproduced.",
+      "verification": "Source encoding and locale verified from captured production catalog; no Linux en_US.UTF-8 test. This exception does NOT establish collation parity or correctness for future populated values.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "database_settings:-:app.settings.jwt_exp",
+      "sha256": "7bfe87018647585560a51039b8e81bb0bc3c6ebdd80a2a405f6b44f800395650",
+      "reason": "Database-level setting not read by any public object; B2 does not use it.",
+      "verification": "Captured value matches the hashed md5. Public function, view, policy, default, constraint and index text checked.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "default_acl:postgres:storage:S",
+      "sha256": "e1663aff0d824a2bb8f7014de4d3cfb7128327d97130fc8cb4e73f272b526c72",
+      "reason": "Default privileges for sequences that postgres creates later in schema storage; B2 creates nothing there.",
+      "verification": "Manifest value equals the separate default-ACL capture. B2 up/down SQL names only public objects.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "default_acl:postgres:storage:f",
+      "sha256": "be8b6266566ac2b59dd5451b97e8e7d54704bbfa6b11e63591ead55a5bc9e31c",
+      "reason": "Default privileges for functions that postgres creates later in schema storage; B2 creates nothing there.",
+      "verification": "Manifest value equals the separate default-ACL capture. B2 up/down SQL names only public objects.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "default_acl:postgres:storage:r",
+      "sha256": "ed09b2bd33dfdfcb340b0659734924040a46a644db4ca0cff912f480db3d75a3",
+      "reason": "Default privileges for tables that postgres creates later in schema storage; B2 creates nothing there.",
+      "verification": "Manifest value equals the separate default-ACL capture. B2 up/down SQL names only public objects.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "default_acl:supabase_admin:extensions:S",
+      "sha256": "eae92865f8095346b8d4ff34e8f9950864122bde57533220560a2b114f81cf4a",
+      "reason": "Default privileges for sequences that supabase_admin creates later in schema extensions; B2 creates nothing there.",
+      "verification": "Manifest value equals the separate default-ACL capture. B2 up/down SQL names only public objects.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "default_acl:supabase_admin:extensions:f",
+      "sha256": "b9f5281c01fa6770f581c5f2336f340b2bfa899f2358b26bbb695c0c42cc4fa1",
+      "reason": "Default privileges for functions that supabase_admin creates later in schema extensions; B2 creates nothing there.",
+      "verification": "Manifest value equals the separate default-ACL capture. B2 up/down SQL names only public objects.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "default_acl:supabase_admin:extensions:r",
+      "sha256": "ccdd3a8eaa217e9bbf0879eb3c489be4a5865a71bd9b9c427264048a62e8faf2",
+      "reason": "Default privileges for tables that supabase_admin creates later in schema extensions; B2 creates nothing there.",
+      "verification": "Manifest value equals the separate default-ACL capture. B2 up/down SQL names only public objects.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "default_acl:supabase_admin:graphql:S",
+      "sha256": "5ebc5153442ecf1bec5cd26e90e7fe5340c2d3f1f5f608e3fc4898c02fe47bdd",
+      "reason": "Default privileges for sequences that supabase_admin creates later in schema graphql; B2 creates nothing there.",
+      "verification": "Manifest value equals the separate default-ACL capture. B2 up/down SQL names only public objects.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "default_acl:supabase_admin:graphql:f",
+      "sha256": "988e9c75e1e3ae73dd1b9d911153ca4f3a37354f0f8da389a831951082a0ab9b",
+      "reason": "Default privileges for functions that supabase_admin creates later in schema graphql; B2 creates nothing there.",
+      "verification": "Manifest value equals the separate default-ACL capture. B2 up/down SQL names only public objects.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "default_acl:supabase_admin:graphql:r",
+      "sha256": "4914b6357631043d821960631b7fdd85c1d73f6baeec2e3ee495e0c6de55a888",
+      "reason": "Default privileges for tables that supabase_admin creates later in schema graphql; B2 creates nothing there.",
+      "verification": "Manifest value equals the separate default-ACL capture. B2 up/down SQL names only public objects.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "default_acl:supabase_admin:graphql_public:S",
+      "sha256": "b42e745a32cac3e8c545668406ed2377c504a4c6ba77572e8728660957721135",
+      "reason": "Default privileges for sequences that supabase_admin creates later in schema graphql_public; B2 creates nothing there.",
+      "verification": "Manifest value equals the separate default-ACL capture. B2 up/down SQL names only public objects.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "default_acl:supabase_admin:graphql_public:f",
+      "sha256": "035bbceb81ccc6c37621b988e2f387c3b19f9f6d25ee6304033a45091c15f7b6",
+      "reason": "Default privileges for functions that supabase_admin creates later in schema graphql_public; B2 creates nothing there.",
+      "verification": "Manifest value equals the separate default-ACL capture. B2 up/down SQL names only public objects.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "default_acl:supabase_admin:graphql_public:r",
+      "sha256": "6103e7a05801597674648dfc16c43d1f2204824ce35730af630838ed70729344",
+      "reason": "Default privileges for tables that supabase_admin creates later in schema graphql_public; B2 creates nothing there.",
+      "verification": "Manifest value equals the separate default-ACL capture. B2 up/down SQL names only public objects.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "default_acl:supabase_admin:realtime:S",
+      "sha256": "c8152b28c6c3b892bf7a324de4a9d507d06cb0d5012877c20547275261c616bd",
+      "reason": "Default privileges for sequences that supabase_admin creates later in schema realtime; B2 creates nothing there.",
+      "verification": "Manifest value equals the separate default-ACL capture. B2 up/down SQL names only public objects.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "default_acl:supabase_admin:realtime:f",
+      "sha256": "220afce14e0348040ebd9e3cabc4d4e242dd88fcc1d51fa534dc575134024311",
+      "reason": "Default privileges for functions that supabase_admin creates later in schema realtime; B2 creates nothing there.",
+      "verification": "Manifest value equals the separate default-ACL capture. B2 up/down SQL names only public objects.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "default_acl:supabase_admin:realtime:r",
+      "sha256": "05e73be3419cc2b33915fb49e12f7fd8550f8489d1069e22a57e7dfbd6dbfa93",
+      "reason": "Default privileges for tables that supabase_admin creates later in schema realtime; B2 creates nothing there.",
+      "verification": "Manifest value equals the separate default-ACL capture. B2 up/down SQL names only public objects.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "default_acl:supabase_auth_admin:auth:S",
+      "sha256": "1ddcb94c30a422b6b4cf1dd37ae79b41755ca274571cc60bc3bf87db8e770cc2",
+      "reason": "Default privileges for sequences that supabase_auth_admin creates later in schema auth; B2 creates nothing there.",
+      "verification": "Manifest value equals the separate default-ACL capture. B2 up/down SQL names only public objects.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "default_acl:supabase_auth_admin:auth:f",
+      "sha256": "11499b81f14e7dcdffab391d5a4b55f97b07db04fab57866e19dd0604d6f4030",
+      "reason": "Default privileges for functions that supabase_auth_admin creates later in schema auth; B2 creates nothing there.",
+      "verification": "Manifest value equals the separate default-ACL capture. B2 up/down SQL names only public objects.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "default_acl:supabase_auth_admin:auth:r",
+      "sha256": "7c0eb421874cc71684e715a4e793b5441bf71083ee7c000b969904ce490b9c0b",
+      "reason": "Default privileges for tables that supabase_auth_admin creates later in schema auth; B2 creates nothing there.",
+      "verification": "Manifest value equals the separate default-ACL capture. B2 up/down SQL names only public objects.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "event_triggers:graphql_watch_ddl",
+      "sha256": "2bb41507e018ac2500b49d28519f2befb6c405ebd910c0fc9375e3b41595606f",
+      "reason": "Advances graphql.seq_schema_version once per DDL command: 32 on up, 4 on down. A sequence advance survives rollback. Fires during B2 up and down.",
+      "verification": "Definition md5 matches the captured body. Body installed on a disposable server and B2 up and down run against it.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)",
+      "acknowledges_migration_ddl": true
+    },
+    {
+      "id": "event_triggers:graphql_watch_drop",
+      "sha256": "2954f23fbc66efd321a5f93664c5999786b9d6b684b9d432bbe532aab40766c0",
+      "reason": "Same function on sql_drop: 4 further advances on down. Fires during B2 down.",
+      "verification": "Definition md5 matches the captured body. Body installed on a disposable server and B2 up and down run against it.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)",
+      "acknowledges_migration_ddl": true
+    },
+    {
+      "id": "event_triggers:issue_graphql_placeholder",
+      "sha256": "ad5bf51dcbf62d875995809fc6cc83374ed96aa8b84b934911d79944028d5ce0",
+      "reason": "sql_drop filtered to DROP EXTENSION. Recreates a stub graphql_public.graphql when that schema's object is dropped. No GRANT statement. Does not fire during B2.",
+      "verification": "Definition md5 matches the captured body. Body installed on a disposable server and B2 up and down run against it.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "event_triggers:issue_pg_cron_access",
+      "sha256": "0ec836ca5652f2609ce12f36887ba9d60a5d8ef5aef6e5436610cc478ecceaa5",
+      "reason": "ddl_command_end filtered to CREATE EXTENSION; acts only for pg_cron. Grants on schema cron and alters default privileges there. Does not fire during B2.",
+      "verification": "Definition md5 matches the captured body. Body installed on a disposable server and B2 up and down run against it.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "event_triggers:issue_pg_graphql_access",
+      "sha256": "25b45bab74b31b89d3babf8e8dbbecd9b71a86cd59e536247002cc0038fb47d2",
+      "reason": "ddl_command_end filtered to CREATE FUNCTION; returns unless the object belongs to pg_graphql. Recreates the wrapper; grants on schema graphql and graphql.resolve, none on the wrapper itself. Does not fire during B2.",
+      "verification": "Definition md5 matches the captured body. Body installed on a disposable server and B2 up and down run against it.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "event_triggers:issue_pg_net_access",
+      "sha256": "57a4ff9c6fa680540be872ae805cf1a89eefb4bfb6ada9b3a052aff8a33bd3b3",
+      "reason": "ddl_command_end filtered to CREATE EXTENSION; acts only for pg_net. May create role supabase_functions_admin and grant on schema net. Does not fire during B2.",
+      "verification": "Definition md5 matches the captured body. Body installed on a disposable server and B2 up and down run against it.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "event_triggers:pgrst_ddl_watch",
+      "sha256": "8daf112cdf9340884a59441719ccec86ff2a466289f844634e785c410d56cd10",
+      "reason": "NOTIFY pgrst 'reload schema' for ALTER TABLE and COMMENT (not CREATE INDEX or DROP INDEX). One delivered notification on each commit. Fires during B2 up and down.",
+      "verification": "Definition md5 matches the captured body. Body installed on a disposable server and B2 up and down run against it.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)",
+      "acknowledges_migration_ddl": true
+    },
+    {
+      "id": "event_triggers:pgrst_drop_watch",
+      "sha256": "b527bba5963f915619b9dd2db146da5ed0ddbcc1bbdc3d2f930f4e712d1806f8",
+      "reason": "Fires but sends nothing: its object-type list has no column or index. With pgrst_ddl_watch disabled, up and down delivered no notification. Fires during B2 down.",
+      "verification": "Definition md5 matches the captured body. Body installed on a disposable server and B2 up and down run against it.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)",
+      "acknowledges_migration_ddl": true
+    },
+    {
+      "id": "extensions:pg_graphql",
+      "sha256": "4145aefc1a0d794b3a8e331cdfb7dd2c87c87de57fc819fb3b209aa4bc815ffc",
+      "reason": "The local Windows restore does not install pg_graphql 1.5.11. GraphQL sequence event-trigger behavior was simulated locally, but the live extension and GraphQL API were not reproduced.",
+      "verification": "Production pg_graphql version 1.5.11 and its relevant event-trigger definition were read; no Supabase-compatible extension runtime/API test. Indirect B2 DDL dependency acknowledged.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "extensions:supabase_vault",
+      "sha256": "f80260367d04bf3853f1a99eb3ae13b31c01192c84b5b29af5d5a71c246bc016",
+      "reason": "The local restore omits supabase_vault 0.3.1 and vault data. No direct B2 dependency identified, but the extension and secrets are not recovered by this public-schema backup.",
+      "verification": "Production extension version 0.3.1 identified; public dependency scan found none. Vault secrets, data and extension operation NOT verified or backed up by this procedure.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "role_settings:authenticator:session_preload_libraries",
+      "sha256": "a09e50607d428315ef2a5987037655c5d6c08d1c64e2d2cac1caf32fbefa2015",
+      "reason": "Local restore lacks authenticator session preloads supautils and safeupdate; these concern API role sessions, not the postgres migration connection.",
+      "verification": "Production setting captured exactly; authenticator/PostgREST session behavior and safety policies were NOT reproduced.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "schemas:auth",
+      "sha256": "d209da26a42b1becefb4f4568c6141d6c198c55f815cd732816699d4ae4d751b",
+      "reason": "Platform schema auth is outside the backup and outside B2.",
+      "verification": "No catalog dependency from public (capture q16: 0 rows); gate text search of public found no reference; repository application code makes no call into it.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "schemas:extensions",
+      "sha256": "7cc3eb5a6664aa47e9a7a084a8cdd2862e441fc735100f4ae61f1946346be0e4",
+      "reason": "Local restore differs from Supabase extensions schema. Six non-extension function objects correspond to the captured event-trigger functions, two of which execute for B2, but extension-owned functions and live runtime are not fully reproduced.",
+      "verification": "Schema ownership and six names pinned; six function bodies hashed/captured and their B2 event-trigger effects tested locally. Actual Supabase runtime behavior and other functions are NOT verified.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "schemas:graphql",
+      "sha256": "2297de09d82d5df8b2d960f97c982ff46e1a9bbf461603ce26ca19cfc9b5d92c",
+      "reason": "Local restore lacks Supabase graphql schema. B2 indirectly depends on graphql.increment_schema_version and its sequence through live event triggers; full GraphQL runtime is not restored.",
+      "verification": "Production schema owner and trigger body recorded; locally simulated schema-version increment behavior, but live GraphQL service API and schema effects are NOT verified.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "schemas:graphql_public",
+      "sha256": "9ff63bb69827f13818e970c7cddad343059a1817c02efb9681c5b42e31f5dd05",
+      "reason": "Local restore lacks graphql_public wrapper schema and its extension-owned function. No direct B2 DDL dependency identified; GraphQL endpoint behavior is outside the restore.",
+      "verification": "Production schema ownership and graphql_public.graphql owner/ACL recorded separately; wrapper API and recreation role/permissions NOT verified.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "schemas:pgbouncer",
+      "sha256": "9b257f1bee6f32e391bc2a48ac5014a41dbf76eadd5729635f155040e69b5508",
+      "reason": "Platform schema pgbouncer is outside the backup and outside B2.",
+      "verification": "No catalog dependency from public (capture q16: 0 rows); gate text search of public found no reference; repository application code makes no call into it.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "schemas:realtime",
+      "sha256": "9439bdf390575b979e19c6c4d03a3b51ddbbc98c580512c9ee8802d5e2a3a4f4",
+      "reason": "Platform schema realtime is outside the backup and outside B2.",
+      "verification": "No catalog dependency from public (capture q16: 0 rows); gate text search of public found no reference; repository application code makes no call into it.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "schemas:storage",
+      "sha256": "bda03b4c7cee221404a2c7d525fa24412250a461b4556265eca7ca322c3f22d7",
+      "reason": "Platform schema storage is outside the backup and outside B2.",
+      "verification": "No catalog dependency from public (capture q16: 0 rows); gate text search of public found no reference; repository application code makes no call into it.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    },
+    {
+      "id": "schemas:vault",
+      "sha256": "f83bdd9e8f2daab89c96004ee906d8d21077398888889cb3998888aeebfd8c1c",
+      "reason": "Local restore lacks vault schema and its extension-owned contents, which are outside the public-schema backup; no direct B2 dependency identified.",
+      "verification": "Production schema owner checked and no public dependency identified. Vault data, secrets and behavior are NOT restored or verified.",
+      "approved_by": "SCIPHR project owner (explicit chat approval, 2026-12-08)"
+    }
+  ]
 }
