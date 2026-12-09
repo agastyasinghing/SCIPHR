@@ -429,20 +429,165 @@ def test_gate_refuses_unexcepted_omitted_or_misdescribed_deviations(tmp_path, ke
 
     _check(rec, files("ok", listed), policy=full)
     with pytest.raises(gate.GateRefused, match="not excepted: no documented exception"):
-        _check(rec, files("none", listed))                           # the committed (empty) list
+        _check(rec, files("none", listed))                           # the committed list covers no 'watch' trigger
     with pytest.raises(gate.GateRefused, match="omits event triggers: watch"):
         _check(rec, files("omit", listed[1:]), policy=full)
     with pytest.raises(gate.GateRefused, match="misdescribes"):
         _check(rec, files("lie", [{**listed[0], "sha256": "0" * 64}]), policy=full)
 
 
-def test_committed_exception_list_is_empty_and_a_malformed_one_is_refused(tmp_path):
-    assert gate.load_exceptions(gate.ProductionPolicy().exceptions_file) == {}
-    for body in ("{}", "[]", "x", json.dumps({"schema": gate.EXCEPTIONS_SCHEMA, "exceptions": [{}]})):
-        path = tmp_path / "e.json"
-        path.write_text(body)
+# The 39 owner-approved H12-6c exceptions (review of backup 20261209T003836604305Z).  A change to the
+# committed file needs a new review and a matching change here.
+APPROVED_EXCEPTIONS = {
+    "database:locale":
+        "3320a7b209f100bb96ff0c7c3b735c334774678405d42082c536da1f0167ac4a",
+    "database_settings:-:app.settings.jwt_exp":
+        "7bfe87018647585560a51039b8e81bb0bc3c6ebdd80a2a405f6b44f800395650",
+    "default_acl:postgres:storage:S":
+        "e1663aff0d824a2bb8f7014de4d3cfb7128327d97130fc8cb4e73f272b526c72",
+    "default_acl:postgres:storage:f":
+        "be8b6266566ac2b59dd5451b97e8e7d54704bbfa6b11e63591ead55a5bc9e31c",
+    "default_acl:postgres:storage:r":
+        "ed09b2bd33dfdfcb340b0659734924040a46a644db4ca0cff912f480db3d75a3",
+    "default_acl:supabase_admin:extensions:S":
+        "eae92865f8095346b8d4ff34e8f9950864122bde57533220560a2b114f81cf4a",
+    "default_acl:supabase_admin:extensions:f":
+        "b9f5281c01fa6770f581c5f2336f340b2bfa899f2358b26bbb695c0c42cc4fa1",
+    "default_acl:supabase_admin:extensions:r":
+        "ccdd3a8eaa217e9bbf0879eb3c489be4a5865a71bd9b9c427264048a62e8faf2",
+    "default_acl:supabase_admin:graphql:S":
+        "5ebc5153442ecf1bec5cd26e90e7fe5340c2d3f1f5f608e3fc4898c02fe47bdd",
+    "default_acl:supabase_admin:graphql:f":
+        "988e9c75e1e3ae73dd1b9d911153ca4f3a37354f0f8da389a831951082a0ab9b",
+    "default_acl:supabase_admin:graphql:r":
+        "4914b6357631043d821960631b7fdd85c1d73f6baeec2e3ee495e0c6de55a888",
+    "default_acl:supabase_admin:graphql_public:S":
+        "b42e745a32cac3e8c545668406ed2377c504a4c6ba77572e8728660957721135",
+    "default_acl:supabase_admin:graphql_public:f":
+        "035bbceb81ccc6c37621b988e2f387c3b19f9f6d25ee6304033a45091c15f7b6",
+    "default_acl:supabase_admin:graphql_public:r":
+        "6103e7a05801597674648dfc16c43d1f2204824ce35730af630838ed70729344",
+    "default_acl:supabase_admin:realtime:S":
+        "c8152b28c6c3b892bf7a324de4a9d507d06cb0d5012877c20547275261c616bd",
+    "default_acl:supabase_admin:realtime:f":
+        "220afce14e0348040ebd9e3cabc4d4e242dd88fcc1d51fa534dc575134024311",
+    "default_acl:supabase_admin:realtime:r":
+        "05e73be3419cc2b33915fb49e12f7fd8550f8489d1069e22a57e7dfbd6dbfa93",
+    "default_acl:supabase_auth_admin:auth:S":
+        "1ddcb94c30a422b6b4cf1dd37ae79b41755ca274571cc60bc3bf87db8e770cc2",
+    "default_acl:supabase_auth_admin:auth:f":
+        "11499b81f14e7dcdffab391d5a4b55f97b07db04fab57866e19dd0604d6f4030",
+    "default_acl:supabase_auth_admin:auth:r":
+        "7c0eb421874cc71684e715a4e793b5441bf71083ee7c000b969904ce490b9c0b",
+    "event_triggers:graphql_watch_ddl":
+        "2bb41507e018ac2500b49d28519f2befb6c405ebd910c0fc9375e3b41595606f",
+    "event_triggers:graphql_watch_drop":
+        "2954f23fbc66efd321a5f93664c5999786b9d6b684b9d432bbe532aab40766c0",
+    "event_triggers:issue_graphql_placeholder":
+        "ad5bf51dcbf62d875995809fc6cc83374ed96aa8b84b934911d79944028d5ce0",
+    "event_triggers:issue_pg_cron_access":
+        "0ec836ca5652f2609ce12f36887ba9d60a5d8ef5aef6e5436610cc478ecceaa5",
+    "event_triggers:issue_pg_graphql_access":
+        "25b45bab74b31b89d3babf8e8dbbecd9b71a86cd59e536247002cc0038fb47d2",
+    "event_triggers:issue_pg_net_access":
+        "57a4ff9c6fa680540be872ae805cf1a89eefb4bfb6ada9b3a052aff8a33bd3b3",
+    "event_triggers:pgrst_ddl_watch":
+        "8daf112cdf9340884a59441719ccec86ff2a466289f844634e785c410d56cd10",
+    "event_triggers:pgrst_drop_watch":
+        "b527bba5963f915619b9dd2db146da5ed0ddbcc1bbdc3d2f930f4e712d1806f8",
+    "extensions:pg_graphql":
+        "4145aefc1a0d794b3a8e331cdfb7dd2c87c87de57fc819fb3b209aa4bc815ffc",
+    "extensions:supabase_vault":
+        "f80260367d04bf3853f1a99eb3ae13b31c01192c84b5b29af5d5a71c246bc016",
+    "role_settings:authenticator:session_preload_libraries":
+        "a09e50607d428315ef2a5987037655c5d6c08d1c64e2d2cac1caf32fbefa2015",
+    "schemas:auth":
+        "d209da26a42b1becefb4f4568c6141d6c198c55f815cd732816699d4ae4d751b",
+    "schemas:extensions":
+        "7cc3eb5a6664aa47e9a7a084a8cdd2862e441fc735100f4ae61f1946346be0e4",
+    "schemas:graphql":
+        "2297de09d82d5df8b2d960f97c982ff46e1a9bbf461603ce26ca19cfc9b5d92c",
+    "schemas:graphql_public":
+        "9ff63bb69827f13818e970c7cddad343059a1817c02efb9681c5b42e31f5dd05",
+    "schemas:pgbouncer":
+        "9b257f1bee6f32e391bc2a48ac5014a41dbf76eadd5729635f155040e69b5508",
+    "schemas:realtime":
+        "9439bdf390575b979e19c6c4d03a3b51ddbbc98c580512c9ee8802d5e2a3a4f4",
+    "schemas:storage":
+        "bda03b4c7cee221404a2c7d525fa24412250a461b4556265eca7ca322c3f22d7",
+    "schemas:vault":
+        "f83bdd9e8f2daab89c96004ee906d8d21077398888889cb3998888aeebfd8c1c",
+}
+APPROVED_TRIGGER_ACKS = {"event_triggers:graphql_watch_ddl", "event_triggers:graphql_watch_drop",
+                         "event_triggers:pgrst_ddl_watch", "event_triggers:pgrst_drop_watch"}
+
+
+def _committed_entries():
+    with open(gate.ProductionPolicy().exceptions_file, encoding="utf-8") as fh:
+        return json.load(fh)["exceptions"]
+
+
+def _approved_dev(ident):
+    return {"id": ident, "kind": ident.split(":", 1)[0], "sha256": APPROVED_EXCEPTIONS[ident],
+            "referenced_by_public": [], "fires_on_migration": ident in APPROVED_TRIGGER_ACKS}
+
+
+def test_committed_exception_list_is_exactly_the_reviewed_one():
+    entries = _committed_entries()
+    assert len(entries) == len(APPROVED_EXCEPTIONS) == 39
+    assert {e["id"]: e["sha256"] for e in entries} == APPROVED_EXCEPTIONS
+    loaded = gate.load_exceptions(gate.ProductionPolicy().exceptions_file)
+    assert set(loaded) == set(APPROVED_EXCEPTIONS)
+    for ident, entry in loaded.items():
+        for field in ("reason", "verification", "approved_by"):
+            assert isinstance(entry.get(field), str) and entry[field].strip(), (ident, field)
+        assert gate.exception_problem(_approved_dev(ident), loaded) is None, ident
+    # exactly the four triggers carry the acknowledgement, as a real boolean, and nothing else has the key
+    assert {i: e["acknowledges_migration_ddl"] for i, e in loaded.items()
+            if "acknowledges_migration_ddl" in e} == dict.fromkeys(APPROVED_TRIGGER_ACKS, True)
+    assert all(loaded[i]["acknowledges_migration_ddl"] is True for i in APPROVED_TRIGGER_ACKS)
+
+
+@pytest.mark.parametrize("ident", sorted(APPROVED_EXCEPTIONS))
+def test_a_tampered_copy_of_an_approved_exception_does_not_count(ident):
+    dev, good = _approved_dev(ident), next(e for e in _committed_entries() if e["id"] == ident)
+    without = lambda field: {k: v for k, v in good.items() if k != field}
+
+    def problem(entry):
+        return gate.exception_problem(dev, {ident: entry})
+
+    assert problem(good) is None
+    assert "no documented exception" in gate.exception_problem(dev, {})
+    wrong = ("0" if good["sha256"][0] != "0" else "1") + good["sha256"][1:]
+    for entry in ({**good, "sha256": wrong}, {**good, "sha256": ""}, without("sha256")):
+        assert "different definition" in problem(entry)
+    # the same approval does not carry over to a changed production definition
+    assert "different definition" in gate.exception_problem({**dev, "sha256": wrong}, {ident: good})
+    for field in ("approved_by", "reason", "verification"):
+        for entry in (without(field), {**good, field: ""}, {**good, field: "   "}, {**good, field: None}):
+            assert "lacks" in problem(entry), field
+    if ident in APPROVED_TRIGGER_ACKS:
+        for entry in (without("acknowledges_migration_ddl"), {**good, "acknowledges_migration_ddl": False},
+                      {**good, "acknowledges_migration_ddl": "true"}, {**good, "acknowledges_migration_ddl": 1}):
+            assert "fires on migration" in problem(entry)
+
+
+def test_a_malformed_exception_file_is_refused(tmp_path):
+    entries = _committed_entries()
+    schema = gate.EXCEPTIONS_SCHEMA
+    bodies = ["{}", "[]", "x", "", json.dumps({"schema": schema, "exceptions": [{}]}),
+              json.dumps({"schema": "something-else", "exceptions": entries}),
+              json.dumps({"schema": schema}), json.dumps({"exceptions": entries}),
+              json.dumps({"schema": schema, "exceptions": None}),
+              json.dumps({"schema": schema, "exceptions": entries + [entries[0]]}),                     # duplicate id
+              json.dumps({"schema": schema, "exceptions": entries + [{**entries[0], "sha256": "0" * 64}]})]
+    path = tmp_path / "e.json"
+    for body in bodies:
+        path.write_text(body, encoding="utf-8")
         with pytest.raises(gate.GateRefused, match="malformed"):
             gate.load_exceptions(str(path))
+    with pytest.raises(gate.GateRefused):
+        gate.load_exceptions(str(tmp_path / "absent.json"))
 
 
 def test_restore_comparison_flags_missing_and_changed_platform_items():
