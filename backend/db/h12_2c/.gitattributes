@@ -1,0 +1,3 @@
+# Reviewed bytes: no line-ending conversion, so the SHA-256 values stay valid on every checkout.
+*.sql -text
+*.md -text
